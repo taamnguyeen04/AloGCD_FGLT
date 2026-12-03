@@ -1,0 +1,18 @@
+{
+  "id": "punk01/pt-diag-prototype-tail-20261203-171953",
+  "title": "pt-diag-prototype-tail-20261203-171953",
+  "code_file": "run_script.py",
+  "language": "python",
+  "kernel_type": "script",
+  "is_private": false,
+  "enable_gpu": true,
+  "machine_shape": "NvidiaTeslaT4",
+  "enable_internet": true,
+  "docker_image": "gcr.io/kaggle-private-byod/python@sha256:de153e6d303881930c51286216393d56f56b26458d0661350305a1e8144eea01",
+  "dataset_sources": [
+    "nguyntrnminhtm/gcd-data",
+    "minhtmnguyntrn/imagenet100-cmc"
+  ],
+  "competition_sources": [],
+  "kernel_sources": []
+}
