@@ -262,6 +262,8 @@ def main():
     parser.add_argument("--spare-preset", "--spare_preset", dest="spare_preset",
                         choices=list(_SPARE_PRESETS), default=None,
                         help="Preset SPARE/diag flags without quoting --extra-args")
+    parser.add_argument("--private", action="store_true", default=False,
+                        help="Push Kaggle kernel as private (default: public)")
     parser.add_argument("--dry-run", "--dry_run", dest="dry_run", action="store_true", help="Build kernel locally without pushing")
     args = parser.parse_args()
     if args.spare_preset:
@@ -410,7 +412,7 @@ sys.exit(process.returncode)
         "code_file": "run_script.py",
         "language": "python",
         "kernel_type": "script",
-        "is_private": "true",
+        "is_private": "true" if args.private else "false",
         "enable_gpu": "true",
         "enable_tpu": "false",
         "enable_internet": "true",
