@@ -164,9 +164,20 @@ def _shallowest(cands):
     return sorted(cands, key=lambda p: len(p.parts))
 
 
-def find_herbarium(dirs, children):
+def find_herbarium(dirs, files_or_children=None):
     """Root = parent of a dir holding exactly 683 class subdirs (small-train ...)."""
-    cands = _shallowest([d for d in dirs if d != KAGGLE_INPUT and len(children.get(d, [])) == 683])
+    if isinstance(files_or_children, dict):
+        cands = _shallowest([
+            d for d in dirs
+            if d != KAGGLE_INPUT and len(files_or_children.get(d, [])) == 683
+        ])
+    else:
+        from collections import Counter
+        child_counts = Counter(d.parent for d in dirs if d != KAGGLE_INPUT)
+        cands = _shallowest([
+            d for d in dirs
+            if d != KAGGLE_INPUT and child_counts.get(d, 0) == 683
+        ])
     for d in cands:
         parent = d.parent
         return parent if parent.parent.exists() else d
