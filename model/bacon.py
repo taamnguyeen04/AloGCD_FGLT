@@ -119,7 +119,7 @@ def _log_eval_compact(args, tag, epoch, all_acc, old_acc, new_acc, acc_list,
 
 
 def train_dual(ce_backbone, ce_head, cl_backbone, cl_head, train_loader, test_loader, args,
-               unlabeled_train_eval_loader=None):
+               unlabeled_train_eval_loader=None, labeled_eval_loader=None):
     def set_model(train=False, eval=False):
         assert (train ^ eval)
         if train:
@@ -131,6 +131,29 @@ def train_dual(ce_backbone, ce_head, cl_backbone, cl_head, train_loader, test_lo
 
     from util.cluster_and_log_utils import set_args_mmf
     set_args_mmf(args, train_loader)
+
+    # ---- LOG / CHẨN ĐOÁN: hạ tầng debug (không đổi huấn luyện) ----
+    from model.debug_log import RunDebugger, tensor_stats
+    from model import diagnostics as diag
+    args.dbg = RunDebugger(args)
+    dbg = args.dbg
+    _groups = diag.class_group_sets(args)  # chụp nhóm Many/Med/Few 1 lần
+    dbg.dump_run_info()
+    args.logger.info('[GROUPS] known many/med/few = {}/{}/{} | novel many/med/few = {}/{}/{}'.format(
+        len(_groups['k_many']), len(_groups['k_med']), len(_groups['k_few']),
+        len(_groups['u_many']), len(_groups['u_med']), len(_groups['u_few'])))
+    dbg.event('groups', **{k: sorted(v) for k, v in _groups.items()})
+    _dump_epochs = diag.parse_epoch_list(getattr(args, 'dump_feat_epochs', ''), args.epochs)
+    if _dump_epochs:
+        args.logger.info(f'[DUMP] feature dump at epochs {sorted(_dump_epochs)} -> '
+                         f'{os.path.join(args.log_dir, "feats")}')
+    if labeled_eval_loader is None:
+        # train_labelled_test_trans_loader là biến global tạo ở __main__
+        try:
+            labeled_eval_loader = train_labelled_test_trans_loader
+        except NameError:
+            labeled_eval_loader = None
+    _prev_protos = None
 
     save_path = args.model_dir
     if not os.path.exists(save_path):
@@ -179,6 +202,21 @@ def train_dual(ce_backbone, ce_head, cl_backbone, cl_head, train_loader, test_lo
             args.logger.info("AdaPart:          DISABLED")
         args.logger.info(f"Logit Adjust:     {'ACTIVE' if getattr(args, 'use_logit_adjust', False) else 'OFF'} | "
                          f"Teacher: {'ACTIVE (m0=' + str(getattr(args, 'teacher_m0', 0.996)) + ')' if getattr(args, 'use_momentum_teacher', False) else 'OFF'}")
+        args.logger.info(f"Base fixes:       F1 reload-aug={'ON' if getattr(args, 'pseudo_reload_aug', False) else 'OFF'} | "
+                         f"F2 kmeans n_init={getattr(args, 'kmeans_n_init', 10)} "
+                         f"also-CLS={'ON' if getattr(args, 'eval_also_cls', False) else 'OFF'}")
+        args.logger.info(f"SPARE:            proto={getattr(args, 'proto_update', 'ema')} "
+                         f"(gamma={getattr(args, 'sumcount_gamma', 0.5)}, start ep {getattr(args, 'proto_start_epoch', 30)}) | "
+                         f"ownership={'ON' if getattr(args, 'ownership', False) else 'OFF'} "
+                         f"(k0={getattr(args, 'own_k0', 5.0)}, eps={getattr(args, 'own_eps', 0.1)}) | "
+                         f"mode4={'ON' if getattr(args, 'pseudo_mode', 1) == 4 else 'OFF'} "
+                         f"(alpha={getattr(args, 'spare_alpha', 0.05)}, score={getattr(args, 'spare_score', 'max')}, "
+                         f"cap={getattr(args, 'spare_cap', 30)}) | birth={'ON' if getattr(args, 'spare_birth', False) else 'OFF'}")
+        args.logger.info(f"Diagnostics:      debug_level={getattr(args, 'debug_level', 1)} | "
+                         f"swallow={'ON' if getattr(args, 'diag_swallow', False) else 'OFF'} | "
+                         f"dump={getattr(args, 'dump_feat_epochs', '') or 'OFF'} | "
+                         f"slim_ckpt={'ON' if getattr(args, 'save_slim_ckpt', False) else 'OFF'} | "
+                         f"oracle={getattr(args, 'oracle_reroute', 'off')}")
         args.logger.info("=" * 65)
     except Exception as e:
         args.logger.warning(f'[BANNER] skipped: {e}')
@@ -254,7 +292,16 @@ def train_dual(ce_backbone, ce_head, cl_backbone, cl_head, train_loader, test_lo
         C = args.num_classes
 
         part_module = LatentPartModule(dim=d, num_slots=M).to(device)
-        part_bank = PartPrototypeBank(num_classes=C, num_slots=M, dim=d).to(device)
+        part_bank = PartPrototypeBank(
+            num_classes=C, num_slots=M, dim=d,
+            proto_mode=getattr(args, 'proto_update', 'ema'),
+            weight_mode=('ownership' if getattr(args, 'ownership', False) else 'gate'),
+            own_k0=getattr(args, 'own_k0', 5.0), own_eps=getattr(args, 'own_eps', 0.1)).to(device)
+        # số mẫu thật mỗi lớp (cho nhiễu trong Z); cập nhật lại sau mỗi vòng pseudo
+        _cnt0 = {}
+        count_labeled_per_class(train_loader.dataset.labelled_dataset, _cnt0)
+        part_bank.set_class_counts(_cnt0)
+        args.logger.info(f'[AdaPart] bank proto_mode={part_bank.proto_mode} weight_mode={part_bank.weight_mode}')
 
         # part queries + cl late blocks learnable; gate LR riêng; prototypes EMA-only
         nn.init.constant_(part_bank.gate_logits, -1.0)  # a≈0.27, để fused CE mở dần thay vì sập
@@ -307,6 +354,18 @@ def train_dual(ce_backbone, ce_head, cl_backbone, cl_head, train_loader, test_lo
         args._novel_iteration = 0
         args._novel_dim_members = {}  # dim -> set(uq) accepted last novel iter (no-remap guard)
         args._novel_prev_dbi = None   # DBI cau dao: te hon >5% -> skip iter
+        # SPARE / oracle state
+        args._promoted_labels = {}    # uq -> nhãn pseudo đã promote (mọi cửa)
+        args._spare_round = 0
+        args._spare_born_dims = {}    # dim novel -> {parent, slot, epoch, size}
+        args._spare_prev_groups = None
+        args._spare_conf_bar = (float(args.spare_conf_bar) if getattr(args, 'spare_conf_bar', -1) >= 0
+                                else _resolve_conf_bar(args))
+        if args.pseudo_mode == 4:
+            args.logger.info(f"[SPARE] known door: alpha={args.spare_alpha} score={args.spare_score} "
+                             f"cap/class={args.spare_cap} max_total={args.spare_max_total} "
+                             f"conf_bar={args._spare_conf_bar:.4f} (k/C) | stats include pseudo="
+                             f"{args.spare_stats_include_pseudo} | birth={args.spare_birth}")
         if getattr(args, 'enable_novel_pseudo', False):
             args.logger.info("[NOVEL-PSEUDO] Enabled - warmup {w}, freq {f}, max_iters {m}, "
                              "cap/dim {c}, jaccard>={j}, agree>={a}, min_size {s}".format(
@@ -422,6 +481,8 @@ def train_dual(ce_backbone, ce_head, cl_backbone, cl_head, train_loader, test_lo
     set_model(train=True)
 
     def _save_last_checkpoint(ep):
+        if getattr(args, 'no_full_ckpt', False):
+            return
         last_dict = {
             'epoch': ep,
             'best_epoch': int(best_epoch),
@@ -469,6 +530,16 @@ def train_dual(ce_backbone, ce_head, cl_backbone, cl_head, train_loader, test_lo
         comp_meters = {name: AverageMeter() for name in
                        ('cls', 'cps', 'reg', 'sup_con', 'contrastive',
                         'fused', 'spatial', 'gate_reg', 'dist_gate')}
+        # bộ đếm debug theo epoch
+        _dbg_ep = {'n_lab': 0, 'n_unl': 0, 'unl_pred_novel': 0, 'unl_conf_sum': 0.0,
+                   'att_ent': None, 'att_n': 0, 'nan_batches': 0}
+        _proto_start = min(int(getattr(args, 'proto_start_epoch', 30)), args.epochs - 1)
+        _use_sumcount = part_bank is not None and getattr(args, 'proto_update', 'ema') == 'sumcount'
+        _use_own = part_bank is not None and getattr(args, 'ownership', False)
+        if _use_sumcount and epoch > _proto_start:
+            part_bank.decay_sumcount(float(getattr(args, 'sumcount_gamma', 0.5)))
+        if _use_own:
+            part_bank.refresh_ownership()
         _ep_t0 = _time.time()
         pbar = tqdm(train_loader, desc=f'Epoch {epoch}')
         for batch_idx, batch in enumerate(pbar):
@@ -586,13 +657,15 @@ def train_dual(ce_backbone, ce_head, cl_backbone, cl_head, train_loader, test_lo
                         gate_max = a.max(dim=-1)[0].mean().item()
                         pstr += f'gate_max: {gate_max:.2f} '
 
-                        # Gate regularization
-                        loss_gate, _, _ = compute_gate_reg_loss(a)
-                        loss_ce = loss_ce + 0.05 * loss_gate
-                        comp_meters['gate_reg'].update(loss_gate.item(), class_labels.size(0))
+                        # Gate regularization (v1). Với --ownership trọng số slot là
+                        # eps+Z (buffer, không học) -> bỏ L_gate và L_cap.
+                        if not _use_own:
+                            loss_gate, _, _ = compute_gate_reg_loss(a)
+                            loss_ce = loss_ce + 0.05 * loss_gate
+                            comp_meters['gate_reg'].update(loss_gate.item(), class_labels.size(0))
 
                         # Distribution-adaptive gating
-                        if not args.ablate_adaptive_capacity and est_count is not None:
+                        if (not _use_own) and not args.ablate_adaptive_capacity and est_count is not None:
                             pi_hat = est_count.detach().clone().float().to(device)
                             M_target = compute_target_capacity(pi_hat, args.num_slots)
                             loss_dist = compute_dist_adaptive_gate_loss(a, M_target)
@@ -616,8 +689,10 @@ def train_dual(ce_backbone, ce_head, cl_backbone, cl_head, train_loader, test_lo
                 if teacher_ce is not None:
                     _ema_update_teacher(teacher_ce, student_ce, args._teacher_m)
 
-            # --- EMA prototype update (after warmup) ---
-            ema_start = min(30, args.epochs - 1)
+            # --- prototype update (after warmup) ---
+            # ema (v1): EMA theo batch + cửa sổ novel conf>0.7 ở epoch 30–60
+            # sumcount (SPARE): tổng/đếm, chỉ mẫu labeled + đã promote (mask_lab)
+            ema_start = _proto_start
             if part_module is not None and epoch >= ema_start:
                 with torch.no_grad():
                     B_half = class_labels.shape[0] // args.n_views
@@ -625,12 +700,18 @@ def train_dual(ce_backbone, ce_head, cl_backbone, cl_head, train_loader, test_lo
                     lab_v0 = class_labels[:B_half]
                     mask_v0 = mask_lab[:B_half]
 
-                    # Known class EMA
+                    # Known class (labeled + promoted)
                     if mask_v0.sum() > 0:
-                        part_bank.update_ema(r_v0[mask_v0], lab_v0[mask_v0])
+                        if _use_sumcount:
+                            part_bank.update_sumcount(r_v0[mask_v0], lab_v0[mask_v0])
+                        else:
+                            part_bank.update_ema(r_v0[mask_v0], lab_v0[mask_v0])
+                    if _use_own and batch_idx > 0 and \
+                            batch_idx % max(1, int(getattr(args, 'own_refresh_iters', 20))) == 0:
+                        part_bank.refresh_ownership()
 
-                    # Novel class EMA with confidence filtering
-                    if not mask_v0.all() and not args.ablate_confidence:
+                    # Novel class EMA with confidence filtering (chỉ v1/ema)
+                    if (not _use_sumcount) and not mask_v0.all() and not args.ablate_confidence:
                         if ema_start <= epoch <= 60:
                             g_fused_all = student_out[:B_half] + args.part_lambda * part_bank(r_v0)[0]
                             novel_mask = ~mask_v0
@@ -670,6 +751,42 @@ def train_dual(ce_backbone, ce_head, cl_backbone, cl_head, train_loader, test_lo
             pstr += f'sup_con_loss: {sup_con_loss.item():.2f} '
             pstr += f'contrastive_loss: {contrastive_loss.item():.2f} '
 
+            # ---- DEBUG: NaN guard + bộ đếm epoch (không đổi huấn luyện) ----
+            if dbg.level >= 1:
+                _fin = dbg.check_finite(epoch, batch_idx, {
+                    'loss_ce': float(loss_ce.item()), 'loss_cl': float(loss_cl.item()),
+                    'cls': float(cls_loss.item()), 'cps': float(cluster_loss.item()),
+                    'sup_con': float(sup_con_loss.item()),
+                    'contrastive': float(contrastive_loss.item())},
+                    extra={'n_lab': int(mask_lab.sum()), 'uq_head': uq_idxs[:8].tolist()})
+                if not _fin:
+                    _dbg_ep['nan_batches'] += 1
+                with torch.no_grad():
+                    _B2 = class_labels.shape[0] // args.n_views
+                    _ml = mask_lab[:_B2]
+                    _so = student_out[:_B2].detach()
+                    _dbg_ep['n_lab'] += int(_ml.sum())
+                    if (~_ml).any():
+                        _pu = torch.softmax(_so[~_ml] / 0.1, dim=-1)
+                        _cf, _pd = _pu.max(-1)
+                        _dbg_ep['n_unl'] += int((~_ml).sum())
+                        _dbg_ep['unl_pred_novel'] += int((_pd >= args.num_labeled_classes).sum())
+                        _dbg_ep['unl_conf_sum'] += float(_cf.sum())
+                    if part_module is not None and batch_idx % max(1, args.print_freq) == 0:
+                        _A = A.detach().float()
+                        _ent = (-(_A * torch.log(_A + 1e-8)).sum(-1) /
+                                np.log(max(_A.shape[-1], 2))).mean(0).cpu()
+                        _dbg_ep['att_ent'] = _ent if _dbg_ep['att_ent'] is None else _dbg_ep['att_ent'] + _ent
+                        _dbg_ep['att_n'] += 1
+            if dbg.level >= 2 and batch_idx % max(1, args.print_freq) == 0:
+                _ts = {'student_out': tensor_stats(student_out),
+                       'cl_proj': tensor_stats(cl_proj_feature)}
+                if part_module is not None:
+                    _ts['r_norm'] = tensor_stats(r_norm)
+                    _ts['attn_max'] = tensor_stats(A.max(-1)[0])
+                args.logger.info(f'[DBG-TENSOR] ep{epoch} b{batch_idx}: {_ts}')
+                dbg.event('tensor_stats', batch=int(batch_idx), **_ts)
+
             loss_record_cl.update(loss_cl.item(), class_labels.size(0))
             if part_module is not None:
                 # Cộng dồn grad contrastive vào grad part đã có, rồi step cả 4 optimizer một lần.
@@ -678,7 +795,10 @@ def train_dual(ce_backbone, ce_head, cl_backbone, cl_head, train_loader, test_lo
                 scaler.step(optimizer_ce)
                 scaler.step(optimizer_cl)
                 scaler.step(optimizer_part)
-                scaler.step(optimizer_gate)
+                if not _use_own:
+                    # --ownership: gate_logits không nhận gradient; GradScaler (fp16)
+                    # sẽ assert nếu step optimizer không có grad -> bỏ qua.
+                    scaler.step(optimizer_gate)
                 scaler.update()
                 if teacher_ce is not None:
                     _ema_update_teacher(teacher_ce, student_ce, args._teacher_m)
@@ -725,6 +845,36 @@ def train_dual(ce_backbone, ce_head, cl_backbone, cl_head, train_loader, test_lo
             args.logger.info(f'  Loss Components (epoch avg): {_comp_str}')
         if (epoch % 10 == 0 or epoch == args.epochs - 1) and ema_purity_record.count > 0:
             args.logger.info(f"[EMA-Novel] purity={ema_purity_record.avg:.3f}")
+
+        # ---- DEBUG: tóm tắt epoch ----
+        if dbg.level >= 1:
+            _ep_rec = {'loss_ce': float(loss_record_ce.avg), 'loss_cl': float(loss_record_cl.avg),
+                       'epoch_time_s': float(_ep_time),
+                       'comp': {k: float(m.avg) for k, m in comp_meters.items() if m.count > 0},
+                       'n_lab_seen': _dbg_ep['n_lab'], 'n_unl_seen': _dbg_ep['n_unl'],
+                       'unl_pred_novel_pct': (100.0 * _dbg_ep['unl_pred_novel'] / _dbg_ep['n_unl']
+                                              if _dbg_ep['n_unl'] else None),
+                       'unl_conf_mean': (_dbg_ep['unl_conf_sum'] / _dbg_ep['n_unl']
+                                         if _dbg_ep['n_unl'] else None),
+                       'nan_batches': _dbg_ep['nan_batches'],
+                       'train_set_size': len(train_loader.dataset)}
+            _msg = (f"[DBG-EPOCH] ep{epoch}: train set {_ep_rec['train_set_size']} | batches lab/unl seen "
+                    f"{_dbg_ep['n_lab']}/{_dbg_ep['n_unl']} | unlabeled->novel-dim "
+                    f"{(_ep_rec['unl_pred_novel_pct'] or 0):.1f}% | unl conf {(_ep_rec['unl_conf_mean'] or 0):.3f}")
+            if _dbg_ep['att_n'] > 0:
+                _ent = (_dbg_ep['att_ent'] / _dbg_ep['att_n']).tolist()
+                _ep_rec['attn_entropy_per_slot'] = _ent
+                _msg += ' | attn entropy/slot ' + '/'.join(f'{e:.2f}' for e in _ent)
+            if _dbg_ep['nan_batches']:
+                _msg += f" | NaN batches {_dbg_ep['nan_batches']} (!)"
+            args.logger.info(_msg)
+            if part_bank is not None and epoch >= _proto_start:
+                try:
+                    _bank_rec, _prev_protos = diag.log_bank_stats(part_bank, args, epoch, _prev_protos)
+                    _ep_rec['bank'] = _bank_rec
+                except Exception as e:
+                    args.logger.warning(f'[DBG-BANK] failed: {e}')
+            dbg.event('epoch', **_ep_rec)
 
         if (epoch+1) % args.est_freq == 0:
             set_model(eval=True)
@@ -826,10 +976,27 @@ def train_dual(ce_backbone, ce_head, cl_backbone, cl_head, train_loader, test_lo
                                       if part_bank is not None else None),
                         'args_backbone': getattr(args, 'backbone', 'unknown'),
                     }
-                    torch.save(save_dict_unl, save_path + '/model_best_unlabeled.pt')
+                    if not getattr(args, 'no_full_ckpt', False):
+                        torch.save(save_dict_unl, save_path + '/model_best_unlabeled.pt')
                     args.logger.info(f'  [*] New best Unlabeled-Train All Acc: '
                                      f'{best_unl_acc_all:.2f} (epoch {best_unl_epoch}) '
-                                     f'-> model_best_unlabeled.pt')
+                                     + ('-> model_best_unlabeled.pt' if not getattr(args, 'no_full_ckpt', False)
+                                        else '(not saved: --no-full-ckpt)'))
+
+            # ---- CHẨN ĐOÁN: bị nuốt theo head CE trên D_U (GT chỉ để đo) ----
+            _swallow_head = None
+            if getattr(args, 'diag_swallow', False) and unlabeled_train_eval_loader is not None:
+                try:
+                    with dbg.timer('diag_swallow', log=False):
+                        _outU_diag = diag.forward_eval_outputs(
+                            unlabeled_train_eval_loader, args,
+                            ce_backbone=ce_backbone, ce_head=ce_head)
+                        _swallow_head = diag.log_head_swallow(_outU_diag, args, epoch, tag='D_U')
+                    dbg.event('swallow_head', **_swallow_head)
+                    del _outU_diag
+                except Exception as e:
+                    import traceback
+                    args.logger.warning(f'[SWALLOW-HEAD] failed: {e}\n{traceback.format_exc(limit=3)}')
 
             # Per-epoch test history (viec 5: novel-tax line ve post-hoc tu JSON,
             # khong parse log). Lazy-init de run cu khong anh huong.
@@ -859,9 +1026,18 @@ def train_dual(ce_backbone, ce_head, cl_backbone, cl_head, train_loader, test_lo
                     'unl_u_many': (float(acc_list_unl[3]) if acc_list_unl is not None else None),
                     'unl_u_med': (float(acc_list_unl[4]) if acc_list_unl is not None else None),
                     'unl_u_few': (float(acc_list_unl[5]) if acc_list_unl is not None else None),
+                    # chẩn đoán bị nuốt (None nếu không bật)
+                    'swallow_head_novel_to_known': (_swallow_head or {}).get('novel_to_known'),
+                    'swallow_head_u_few': (_swallow_head or {}).get('novel_to_known_u_few'),
+                    'swallow_km_test': (getattr(args, '_last_km_swallow', {}) or {}).get('Test ACC'),
+                    'swallow_km_unl': (getattr(args, '_last_km_swallow', {}) or {}).get('Unlabeled-Train ACC'),
+                    'cls_only_test': (getattr(args, '_last_cls_only', {}) or {}).get('Test ACC'),
+                    'cls_only_unl': (getattr(args, '_last_cls_only', {}) or {}).get('Unlabeled-Train ACC'),
                 })
-            except Exception:
-                pass
+            except Exception as e:
+                args.logger.warning(f'[HISTORY] append failed: {e}')
+            # ghi ngay (không đợi hết run) để run chết giữa chừng vẫn còn lịch sử
+            dbg.save_json('test_history.json', args._test_history)
 
             # Evaluate and log per-class accuracy
             student_cl.eval()
@@ -914,7 +1090,24 @@ def train_dual(ce_backbone, ce_head, cl_backbone, cl_head, train_loader, test_lo
                     best_acc = train_stats[best_class]['acc']
 
                     args.logger.info(f"[MODE 1-CachA] Best train class: {best_class} (train-acc: {best_acc:.3f})")
+                    # DEBUG: phát hiện "kẹt ở 1 lớp" (nhiều lớp acc=1.0 -> max() luôn trả lớp nhỏ nhất)
+                    _n_perfect = sum(1 for c in train_stats if train_stats[c]['acc'] >= 0.999)
+                    _hist = getattr(args, '_mode1_history', [])
+                    _hist.append(int(best_class))
+                    args._mode1_history = _hist
+                    _top5 = sorted(train_stats, key=lambda c: -train_stats[c]['acc'])[:5]
+                    args.logger.info(f"[MODE 1-DBG] classes with train-acc=1.0: {_n_perfect}/{len(train_stats)} | "
+                                     f"top5 {[(c, round(train_stats[c]['acc'], 3)) for c in _top5]} | "
+                                     f"history of chosen classes {_hist}")
+                    if _hist.count(int(best_class)) > 1:
+                        args.logger.warning(f"[MODE 1-DBG] class {best_class} chosen again "
+                                            f"({_hist.count(int(best_class))} times) — its unused candidates "
+                                            f"are likely exhausted (expect ~0 new samples).")
                     target_class = best_class
+                elif args.pseudo_mode == 4:
+                    # SPARE: xét MỌI lớp known, phủ quyết theo part (xem model/spare.py)
+                    target_class = None
+                    args.logger.info("[MODE 4-SPARE] part-wise veto over all known classes")
                 elif args.pseudo_mode == 3:
                     # Cach B: class co NHIEU mau high-conf nhat (khong can GT nao).
                     # Tra None khi khong class nao qua san -> SKIP iteration (khong bom rac).
@@ -949,9 +1142,30 @@ def train_dual(ce_backbone, ce_head, cl_backbone, cl_head, train_loader, test_lo
                     args.logger.info(f"[MODE 2] High confidence threshold across all classes: {args.confidence_threshold}")
 
                 # Collect pseudo labels (Mode 3 skip / Mode 0 -> empty, khong bom rac)
+                _spare_log = None
+                _pseudo_t0 = _time.time()
                 if args.pseudo_mode == 0 or \
                         (args.pseudo_mode == 3 and getattr(args, '_mode3_skip', False)):
                     new_pseudo, newly_used = [], set()
+                elif args.pseudo_mode == 4:
+                    from model.spare import merge_collapsed_born_dims, spare_known_door
+                    args._spare_round += 1
+                    _spare_merged = merge_collapsed_born_dims(
+                        part_bank, args, args._spare_round,
+                        train_loader=train_loader,
+                        labeled_class_counts=labeled_class_counts,
+                        pseudo_added_per_class=pseudo_added_per_class)
+                    with dbg.timer('spare_known_door'):
+                        new_pseudo, newly_used, _spare_log = spare_known_door(
+                            student_ce, cl_backbone, part_module, part_bank,
+                            labeled_eval_loader, unlabeled_train_eval_loader,
+                            used_pseudo_uq_idxs, args, epoch, args._spare_round,
+                            uq2true=args.uq2true, promoted_labels=args._promoted_labels)
+                    if _spare_merged:
+                        _spare_log['merged'] = _spare_merged
+                        dbg.event('spare_merge', round=int(args._spare_round),
+                                  epoch=int(epoch), merged=_spare_merged)
+                    dbg.event('spare_round', **_spare_log)
                 else:
                     new_pseudo, newly_used = collect_pseudo_labels_from_unlabeled(
                         student_ce, unlab_loader,
@@ -963,14 +1177,35 @@ def train_dual(ce_backbone, ce_head, cl_backbone, cl_head, train_loader, test_lo
                         top_ratio=getattr(args, 'pseudo_top_ratio', 0.8),
                         max_label=args.num_labeled_classes if args.pseudo_mode == 2 else None
                     )
+                    for _s in new_pseudo:
+                        _s.setdefault('door', f'known_m{args.pseudo_mode}')
                 used_pseudo_uq_idxs |= newly_used
 
                 if args.pseudo_mode == 0:
                     args.logger.info(f"[MODE 0] Known door OFF — skipping known collection.")
                 elif args.pseudo_mode in (1, 3):
                     args.logger.info(f"Collected {len(new_pseudo)} pseudo samples for class {target_class}")
+                elif args.pseudo_mode == 4:
+                    _nb = sum(1 for s in new_pseudo if s.get('door') == 'spare_birth')
+                    args.logger.info(f"Collected {len(new_pseudo) - _nb} known pseudo samples (SPARE) "
+                                     f"+ {_nb} born-class samples")
                 else:
                     args.logger.info(f"Collected {len(new_pseudo)} pseudo samples across classes (th>={getattr(args, 'confidence_threshold', 0.9)})")
+
+                # ---- T0.8: oracle định tuyến lại (GT, CHỈ chẩn đoán) ----
+                _oracle_log = None
+                if getattr(args, 'oracle_reroute', 'off') != 'off' and unlabeled_train_eval_loader is not None:
+                    with dbg.timer('oracle_reroute'):
+                        _outU_or = diag.forward_eval_outputs(unlabeled_train_eval_loader, args,
+                                                             ce_backbone=ce_backbone, ce_head=ce_head)
+                        _known_before = {int(s['uq_idx']) for s in new_pseudo}
+                        new_pseudo, _or_samples, _oracle_log = diag.oracle_reroute(
+                            _outU_or, new_pseudo, used_pseudo_uq_idxs - _known_before,
+                            args.uq2true, args, epoch, args._spare_conf_bar)
+                        del _outU_or
+                    new_pseudo = new_pseudo + _or_samples
+                    used_pseudo_uq_idxs |= {int(s['uq_idx']) for s in _or_samples}
+                    dbg.event('oracle', **_oracle_log)
 
                 # ---- Novel door (D2): 1 co duy nhat --enable-novel-pseudo ----
                 # Chay SAU cua known, chung used-set (anh known-da-lay thi novel bo qua).
@@ -986,10 +1221,13 @@ def train_dual(ce_backbone, ce_head, cl_backbone, cl_head, train_loader, test_lo
                         args._novel_iteration += 1
                         args.logger.info(f"[NOVEL-PSEUDO] Iteration {args._novel_iteration} "
                                          f"(epoch {epoch})")
-                        new_novel_pseudo = collect_novel_pseudo_from_unlabeled(
-                            student_ce, cl_backbone, unlab_loader,
-                            train_loader, args,
-                            used_uq_idxs=used_pseudo_uq_idxs)
+                        with dbg.timer('novel_door'):
+                            new_novel_pseudo = collect_novel_pseudo_from_unlabeled(
+                                student_ce, cl_backbone, unlab_loader,
+                                train_loader, args,
+                                used_uq_idxs=used_pseudo_uq_idxs)
+                        for _s in new_novel_pseudo:
+                            _s.setdefault('door', 'novel_km')
                         used_pseudo_uq_idxs |= {s['uq_idx'] for s in new_novel_pseudo}
                     else:
                         args.logger.info(f"[NOVEL-PSEUDO] Skipped (epoch {epoch}: "
@@ -1007,37 +1245,55 @@ def train_dual(ce_backbone, ce_head, cl_backbone, cl_head, train_loader, test_lo
                 # ination) or the WRONG old class (confirmation-bias fuel).
                 # ---------------------------------------------------------
                 audit = audit_pseudo_samples(new_pseudo, args.uq2true,
-                                             num_labeled=args.num_labeled_classes)
+                                             num_labeled=args.num_labeled_classes, args=args)
                 log_pseudo_audit(audit, pseudo_iteration, target_class, args)
 
                 if new_pseudo:
-                    # Update train loader
+                    # Update train loader. F1: đọc lại ảnh gốc theo uq_idx (2 view augment thật)
+                    _reload_src = (train_loader.dataset.unlabelled_dataset
+                                   if getattr(args, 'pseudo_reload_aug', False) else None)
                     train_loader = update_train_loader(
-                        train_loader, train_loader.dataset, new_pseudo
+                        train_loader, train_loader.dataset, new_pseudo,
+                        reload_source=_reload_src, args=args
                     )
                     pseudo_samples_added += len(new_pseudo)
                     for s in new_pseudo:
                         pseudo_added_per_class[s['label']] = pseudo_added_per_class.get(s['label'], 0) + 1
+                        args._promoted_labels[int(s['uq_idx'])] = int(s['label'])
+                        s.pop('image', None)   # giải phóng RAM (tensor ảnh không còn dùng)
 
                     # Labeled-set distribution after injection
                     count_pseudo_into(labeled_class_counts, new_pseudo)
                     log_labeled_distribution(orig_labeled_counts, labeled_class_counts,
                                              pseudo_added_per_class, args)
+                    # số mẫu thật mỗi lớp cho Z (gồm mẫu đã promote)
+                    if part_bank is not None:
+                        part_bank.set_class_counts(labeled_class_counts)
+                        if _use_own:
+                            part_bank.refresh_ownership()
 
-                    args.pseudo_events.append({
-                        'iteration': pseudo_iteration,
-                        'epoch': epoch,
-                        'n_selected': len(new_pseudo),
-                        **audit,   # d1 keys + d2 keys (n_novel_correct / n_known_leakage / ...)
-                        # novel gate funnel (None when D2 did not run this iter)
-                        'novel_gate': getattr(args, '_novel_gate_summary', None),
-                        'pseudo_samples_total': pseudo_samples_added,
-                        **{f'labeled_c{c}': labeled_class_counts.get(c, 0)
-                            for c in sorted(set(orig_labeled_counts) | set(labeled_class_counts))},
-                    })
+                # Ghi event MỖI vòng (kể cả vòng không chọn được gì) để debug.
+                args.pseudo_events.append({
+                    'iteration': pseudo_iteration,
+                    'epoch': epoch,
+                    'n_selected': len(new_pseudo),
+                    'empty': len(new_pseudo) == 0,
+                    **audit,   # d1 keys + d2 keys (n_novel_correct / n_known_leakage / ...)
+                    # novel gate funnel (None when D2 did not run this iter)
+                    'novel_gate': getattr(args, '_novel_gate_summary', None),
+                    'spare': _spare_log,
+                    'oracle': _oracle_log,
+                    'pseudo_seconds': round(_time.time() - _pseudo_t0, 1),
+                    'pseudo_samples_total': pseudo_samples_added,
+                    **{f'labeled_c{c}': labeled_class_counts.get(c, 0)
+                        for c in sorted(set(orig_labeled_counts) | set(labeled_class_counts))},
+                })
+                dbg.save_json('pseudo_events.json', args.pseudo_events)
+                if new_pseudo:
                     save_bias_evidence_chart(args.pseudo_events, pseudo_iteration, args)
-                    args.logger.info(f"Total pseudo samples added: {pseudo_samples_added}")
-                    args.logger.info("="*60 + "\n")
+                args.logger.info(f"Total pseudo samples added: {pseudo_samples_added} "
+                                 f"(this round {len(new_pseudo)}, {_time.time() - _pseudo_t0:.1f}s)")
+                args.logger.info("="*60 + "\n")
         
         # Step schedule
         exp_lr_scheduler_ce.step()
@@ -1091,8 +1347,17 @@ def train_dual(ce_backbone, ce_head, cl_backbone, cl_head, train_loader, test_lo
                 'args_backbone': getattr(args, 'backbone', 'unknown'),
             }
 
-            torch.save(save_dict_cl, save_path + f'/model_epoch{epoch}.pt')
-            args.logger.info("model saved to {}.".format(save_path))
+            if not getattr(args, 'no_full_ckpt', False):
+                torch.save(save_dict_cl, save_path + f'/model_epoch{epoch}.pt')
+                args.logger.info("model saved to {}.".format(save_path))
+            else:
+                args.logger.info(f"[CHECKPOINT] best epoch {epoch} (full ckpt not saved: --no-full-ckpt)")
+
+        # ---- ĐƯỜNG 2: dump feature + checkpoint gọn ở các epoch chỉ định ----
+        _is_final_epoch = (epoch == args.epochs - 1) or (epoch >= args.stop_epoch)
+        if (epoch in _dump_epochs) or (_is_final_epoch and _dump_epochs):
+            _dump_and_slim(epoch, args, ce_backbone, ce_head, cl_backbone, part_module, part_bank,
+                           labeled_eval_loader, unlabeled_train_eval_loader, test_loader)
 
         # Periodic last-checkpoint saving (default: every 5 epochs) & on completion
         save_freq = int(getattr(args, 'save_freq', 5) or 5)
@@ -1100,6 +1365,13 @@ def train_dual(ce_backbone, ce_head, cl_backbone, cl_head, train_loader, test_lo
             _save_last_checkpoint(epoch)
 
         _esp = int(getattr(args, 'early_stop_patience', 0) or 0)
+        _will_stop = (_esp > 0 and epochs_since_best >= _esp) or \
+            (float(getattr(args, 'time_budget_hours', 0) or 0) > 0 and
+             (_time.time() - args._train_t0) / 3600.0 >= float(getattr(args, 'time_budget_hours', 0) or 0))
+        if _will_stop and _dump_epochs and not _is_final_epoch and epoch not in _dump_epochs:
+            args.logger.info(f'[DUMP] run is stopping early at ep{epoch} -> dump as "last"')
+            _dump_and_slim(epoch, args, ce_backbone, ce_head, cl_backbone, part_module, part_bank,
+                           labeled_eval_loader, unlabeled_train_eval_loader, test_loader)
         if _esp > 0 and epochs_since_best >= _esp:
             _save_last_checkpoint(epoch)
             args.logger.info(
@@ -1153,13 +1425,22 @@ def train_dual(ce_backbone, ce_head, cl_backbone, cl_head, train_loader, test_lo
     # FINAL EVALUATION with best checkpoint → final_report.txt / .csv
     # ----------------------
     try:
+        _final_on = getattr(args, 'final_eval_on', 'best')
+        if getattr(args, 'no_full_ckpt', False):
+            _final_on = 'last'
         ckpt_path = os.path.join(save_path, f'model_epoch{best_epoch}.pt')
-        if not (best_epoch >= 0 and os.path.exists(ckpt_path)):
+        if _final_on == 'last':
+            # Giao thức "epoch cuối": đánh giá đúng trọng số hiện tại, không nạp ckpt.
+            args.logger.info(f'\n[FINAL EVAL] --final-eval-on last: evaluating CURRENT weights '
+                             f'(epoch {args.current_epoch}), no checkpoint reload.')
+            best_epoch = int(args.current_epoch)
+            ckpt_path = '__current__'
+        elif not (best_epoch >= 0 and os.path.exists(ckpt_path)):
             last_path = os.path.join(save_path, 'model_last.pt')
             if os.path.exists(last_path):
                 ckpt_path = last_path
                 args.logger.info(f'\n[FINAL EVAL] Best checkpoint not found, falling back to {last_path}...')
-        if os.path.exists(ckpt_path):
+        def _reload_final_ckpt(ckpt_path):
             args.logger.info(f'\n[FINAL EVAL] Reloading checkpoint from {ckpt_path}...')
             ckpt = torch.load(ckpt_path, map_location='cuda')
             ce_backbone.load_state_dict(ckpt['ce_backbone'])
@@ -1178,6 +1459,10 @@ def train_dual(ce_backbone, ce_head, cl_backbone, cl_head, train_loader, test_lo
             except Exception as e:
                 args.logger.warning(f'[FINAL EVAL] Part restore skipped: {e}')
             del ckpt
+
+        if ckpt_path == '__current__' or os.path.exists(ckpt_path):
+            if ckpt_path != '__current__':
+                _reload_final_ckpt(ckpt_path)
 
             student_cl = nn.Sequential(cl_backbone, cl_head)
             set_model(eval=True)
@@ -1255,16 +1540,73 @@ def train_dual(ce_backbone, ce_head, cl_backbone, cl_head, train_loader, test_lo
         import json as _json
         hist_dir = os.path.abspath(os.path.join(args.model_dir, os.pardir))
         os.makedirs(hist_dir, exist_ok=True)
-        with open(os.path.join(hist_dir, 'test_history.json'), 'w', encoding='utf-8') as f:
-            _json.dump(getattr(args, '_test_history', []) or [], f)
-        with open(os.path.join(hist_dir, 'pseudo_events.json'), 'w', encoding='utf-8') as f:
-            _json.dump(getattr(args, 'pseudo_events', []) or [], f,
-                       default=lambda o: (dict(o) if isinstance(o, dict) else str(o)))
+        from model.debug_log import atomic_json_dump
+        atomic_json_dump(os.path.join(hist_dir, 'test_history.json'),
+                         getattr(args, '_test_history', []) or [])
+        atomic_json_dump(os.path.join(hist_dir, 'pseudo_events.json'),
+                         getattr(args, 'pseudo_events', []) or [])
+        if getattr(args, 'dbg', None) is not None:
+            _tt = args.dbg.timer_totals
+            if _tt:
+                args.logger.info('[TIMER] totals (min): ' + ', '.join(
+                    f'{k}={v / 60:.1f}' for k, v in sorted(_tt.items(), key=lambda kv: -kv[1])))
+            if args.dbg.nan_count:
+                args.logger.warning(f'[NAN-GUARD] {args.dbg.nan_count} non-finite batches in this run!')
         args.logger.info('[HISTORY] Saved test_history.json + pseudo_events.json '
                          f'({len(getattr(args, "_test_history", []) or [])} test rounds, '
                          f'{len(getattr(args, "pseudo_events", []) or [])} pseudo iters).')
     except Exception as e:
         args.logger.warning(f'[HISTORY] Failed to write history JSONs: {e}')
+
+
+def _dump_and_slim(epoch, args, ce_backbone, ce_head, cl_backbone, part_module, part_bank,
+                   labeled_eval_loader, unl_eval_loader, test_loader):
+    """Đường 2: dump feature (labeled / D_U / test) fp16 + checkpoint gọn.
+    Không đổi huấn luyện; mọi lỗi chỉ cảnh báo."""
+    from model import diagnostics as diag
+    dbg = getattr(args, 'dbg', None)
+    try:
+        import time as _t
+        t0 = _t.time()
+        kw = dict(ce_backbone=ce_backbone, ce_head=ce_head, cl_backbone=cl_backbone,
+                  part_module=part_module, want_attn=bool(getattr(args, 'dump_attn', False)))
+        splits = {}
+        if labeled_eval_loader is not None:
+            splits['L'] = diag.forward_eval_outputs(labeled_eval_loader, args, **kw)
+        if unl_eval_loader is not None:
+            splits['U'] = diag.forward_eval_outputs(unl_eval_loader, args, **kw)
+        if test_loader is not None:
+            splits['T'] = diag.forward_eval_outputs(test_loader, args, **kw)
+        groups = diag.class_group_sets(args)
+        meta = {'epoch': int(epoch), 'source': 'train',
+                'dataset': args.dataset_name, 'imb_ratio': getattr(args, 'imb_ratio', None),
+                'num_labeled_classes': int(args.num_labeled_classes),
+                'num_classes': int(args.num_classes),
+                'groups': {k: sorted(v) for k, v in groups.items()},
+                'promoted_labels': dict(getattr(args, '_promoted_labels', {}) or {}),
+                'born_dims': dict(getattr(args, '_spare_born_dims', {}) or {}),
+                'part_bank': ({k: v.detach().cpu() for k, v in part_bank.state_dict().items()}
+                              if part_bank is not None else None),
+                'flags': {k: getattr(args, k, None) for k in (
+                    'pseudo_mode', 'proto_update', 'ownership', 'use_parts', 'num_slots',
+                    'use_momentum_teacher', 'enable_novel_pseudo', 'oracle_reroute', 'train_seed')}}
+        path = os.path.join(args.log_dir, 'feats', f'feats_ep{epoch}.pt')
+        mb = diag.dump_features(path, splits, meta)
+        sizes = {k: int(v['uq'].numel()) for k, v in splits.items()}
+        att = {k: v.get('attn_stats') for k, v in splits.items() if v.get('attn_stats')}
+        args.logger.info(f'[DUMP] ep{epoch}: {path} ({mb:.1f} MB) sizes={sizes} | {_t.time() - t0:.1f}s')
+        if att:
+            args.logger.info(f'[DUMP] attention stats: {att}')
+        if dbg is not None:
+            dbg.event('dump', path=path, mb=mb, sizes=sizes, attn=att)
+        if getattr(args, 'save_slim_ckpt', False):
+            spath = os.path.join(args.model_dir, f'model_slim_ep{epoch}.pt')
+            smb = diag.save_slim_checkpoint(spath, epoch, args, ce_backbone, ce_head, cl_backbone,
+                                            part_module, part_bank)
+            args.logger.info(f'[SLIM-CKPT] ep{epoch}: {spath} ({smb:.1f} MB)')
+    except Exception as e:
+        import traceback
+        args.logger.warning(f'[DUMP] failed at ep{epoch}: {e}\n{traceback.format_exc(limit=4)}')
 
 
 def quick_kmeans_eval(model, loader, args, epoch, subsample_max=15000, n_init=10):
@@ -1315,6 +1657,8 @@ def test(model, test_loader, epoch, save_name, args, train_loader):
     model.eval()
 
     all_feats = []
+    cls_only_feats = []   # F2: CLS-only song song (chỉ dùng khi --eval-also-cls)
+    _used_concat = False
     targets = np.array([])
     mask = np.array([])
     print('Collating features...')
@@ -1328,6 +1672,8 @@ def test(model, test_loader, epoch, save_name, args, train_loader):
         with torch.autocast(device_type='cuda', dtype=torch.float16,
                             enabled=getattr(args, 'fp16', False)):
             feats = model[0](images)  # follow GCD: clustering on normalized backbone feature
+        if getattr(args, 'eval_also_cls', False):
+            cls_only_feats.append(torch.nn.functional.normalize(feats.float(), dim=-1).detach().cpu().numpy())
 
         # AdaPart Concat Eval: [z_cls || r_pool] khi bật.
         # r_pool = gate-weighted (không mean đều): slot nào gate của class dự đoán
@@ -1351,6 +1697,7 @@ def test(model, test_loader, epoch, save_name, args, train_loader):
                 else:
                     r_pool = r_norm.mean(dim=1)  # fallback khi thiếu bank ref
                 feats = torch.cat([x[:, 0], r_pool], dim=-1)
+                _used_concat = True
 
         feats = feats.float()
         feats = torch.nn.functional.normalize(feats, dim=-1)
@@ -1363,9 +1710,15 @@ def test(model, test_loader, epoch, save_name, args, train_loader):
     # -----------------------
     # K-MEANS
     # -----------------------
-    print('Fitting K-Means...')
+    # F2: n_init=10 mặc định (code cũ không đặt -> sklearn>=1.4 chỉ chạy 1 init, số đo nhiễu).
+    # Muốn tái lập số cũ: --kmeans-n-init 1
+    _n_init = int(getattr(args, 'kmeans_n_init', 10) or 1)
+    print(f'Fitting K-Means (n_init={_n_init})...')
     all_feats = np.concatenate(all_feats)
-    kmeans = KMeans(n_clusters=args.num_labeled_classes + args.num_unlabeled_classes, random_state=0).fit(all_feats)
+    import time as _tmod
+    _t_km = _tmod.time()
+    kmeans = KMeans(n_clusters=args.num_labeled_classes + args.num_unlabeled_classes, random_state=0,
+                    n_init=_n_init).fit(all_feats)
     preds = kmeans.labels_
     print('Done!')
 
@@ -1373,6 +1726,40 @@ def test(model, test_loader, epoch, save_name, args, train_loader):
      ind_map, nmi, ari) = log_accs_from_preds(y_true=targets, y_pred=preds, mask=mask,
                                               T=epoch, eval_funcs=args.eval_funcs, save_name=save_name,
                                               args=args, train_loader=train_loader)
+    try:
+        args.logger.info(f'[EVAL-INFO] {save_name} ep{epoch}: n={len(targets)} feat_dim={all_feats.shape[1]} '
+                         f'({"concat CLS||r_pool" if _used_concat else "CLS-only"}) | kmeans n_init={_n_init} '
+                         f'inertia={kmeans.inertia_:.1f} | {_tmod.time() - _t_km:.1f}s')
+        # Chẩn đoán: mẫu novel rơi vào cụm khớp lớp known (GT chỉ để đo)
+        from model.diagnostics import kmeans_swallow
+        _sw = kmeans_swallow(targets, preds, ind_map, args, save_name, epoch)
+        if getattr(args, '_last_km_swallow', None) is None:
+            args._last_km_swallow = {}
+        args._last_km_swallow[save_name] = _sw.get('novel_in_known_cluster')
+        if getattr(args, 'dbg', None) is not None:
+            args.dbg.event('kmeans_eval', all=float(all_acc), old=float(old_acc),
+                           new=float(new_acc), acc_list=[float(a) for a in acc_list],
+                           nmi=nmi, ari=ari, n_init=_n_init, concat=_used_concat, **_sw)
+    except Exception as e:
+        args.logger.warning(f'[EVAL-INFO] diag failed: {e}')
+
+    # F2: K-means thêm trên CLS-only để thấy phần part đóng góp bao nhiêu vào số eval
+    if getattr(args, 'eval_also_cls', False) and _used_concat and cls_only_feats:
+        try:
+            _cf = np.concatenate(cls_only_feats)
+            _km2 = KMeans(n_clusters=args.num_labeled_classes + args.num_unlabeled_classes,
+                          random_state=0, n_init=_n_init).fit(_cf)
+            (_a2, _o2, _n2, _l2, _m2, _nmi2, _ari2) = log_accs_from_preds(
+                y_true=targets, y_pred=_km2.labels_, mask=mask, T=epoch, eval_funcs=args.eval_funcs,
+                save_name=save_name + ' [CLS-only]', print_output=False, args=args, train_loader=train_loader)
+            args.logger.info(f'[EVAL-CLS-ONLY] {save_name} ep{epoch}: All {_a2:.2f} | Old {_o2:.2f} | '
+                             f'New {_n2:.2f} (concat gave All {all_acc:.2f} | Old {old_acc:.2f} | New {new_acc:.2f}) '
+                             f'| UFew {_l2[5]:.1f} vs {acc_list[5]:.1f}')
+            if getattr(args, '_last_cls_only', None) is None:
+                args._last_cls_only = {}
+            args._last_cls_only[save_name] = {'all': float(_a2), 'old': float(_o2), 'new': float(_n2)}
+        except Exception as e:
+            args.logger.warning(f'[EVAL-CLS-ONLY] failed: {e}')
 
     # PCA / t-SNE / confusion matrix — reuse features & preds already computed
     vis_freq = getattr(args, 'vis_freq', 1)
@@ -1944,10 +2331,65 @@ def collect_novel_pseudo_from_unlabeled(student_ce, cl_backbone, unlab_loader,
         return []
 
 
-def create_pseudo_dataset(pseudo_samples):
-    """Create dataset from pseudo samples."""
+def _build_uq_position_map(dataset):
+    """uq_idx -> vị trí trong dataset (hỗ trợ ConcatDataset lồng nhau)."""
+    pos = {}
+    inner = getattr(dataset, 'datasets', None)
+    if inner is not None:
+        offset = 0
+        for d in inner:
+            sub = _build_uq_position_map(d)
+            for u, p in sub.items():
+                pos[u] = offset + p
+            offset += len(d)
+        return pos
+    uqs = getattr(dataset, 'uq_idxs', None)
+    if uqs is None:
+        raise AttributeError(f'{type(dataset).__name__} has no uq_idxs — cannot reload pseudo images')
+    for p, u in enumerate(uqs):
+        pos[int(u)] = p
+    return pos
+
+
+class ReloadPseudoDataset(torch.utils.data.Dataset):
+    """F1: mẫu pseudo đọc lại ảnh GỐC từ dataset unlabeled (transform train,
+    n_views augment thật) thay vì 1 tensor đã biến đổi lưu sẵn nhân đôi.
+    Trả (list views, nhãn pseudo, uq_idx) — giống item của dataset thật."""
+
+    def __init__(self, samples, source, pos_map=None):
+        self.source = source
+        self.pos_map = pos_map if pos_map is not None else _build_uq_position_map(source)
+        self.labels = [int(s['label']) for s in samples]
+        self.uq_idxs = [int(s['uq_idx']) for s in samples]
+        missing = [u for u in self.uq_idxs if u not in self.pos_map]
+        if missing:
+            raise KeyError(f'{len(missing)} pseudo uq_idx not found in unlabeled source, e.g. {missing[:5]}')
+        self.positions = [self.pos_map[u] for u in self.uq_idxs]
+        self.targets = self.labels   # để count_labeled_per_class / get_dataset_targets đọc được
+        self._checked = 0
+
+    def __len__(self):
+        return len(self.labels)
+
+    def __getitem__(self, idx):
+        img, _true_label_unused, uq = self.source[self.positions[idx]]
+        if self._checked < 3:   # kiểm tra ánh xạ vài lần đầu (rẻ)
+            assert int(uq) == self.uq_idxs[idx], f'uq mismatch {int(uq)} != {self.uq_idxs[idx]}'
+            self._checked += 1
+        return img, self.labels[idx], self.uq_idxs[idx]
+
+
+def create_pseudo_dataset(pseudo_samples, reload_source=None, pos_map=None):
+    """Create dataset from pseudo samples.
+    reload_source != None -> F1 (ReloadPseudoDataset). None -> hành vi v1."""
     import torch
-    
+
+    if reload_source is not None:
+        return ReloadPseudoDataset(pseudo_samples, reload_source, pos_map=pos_map)
+    if any('image' not in s for s in pseudo_samples):
+        raise ValueError('pseudo samples without image tensor need reload_source '
+                         '(bật --pseudo-reload-aug)')
+
     class PseudoDataset(torch.utils.data.Dataset):
         def __init__(self, samples):
             self.images = [s['image'] for s in samples]
@@ -1968,14 +2410,34 @@ def create_pseudo_dataset(pseudo_samples):
     return PseudoDataset(pseudo_samples)
 
 
-def update_train_loader(train_loader, train_dataset, new_pseudo_samples):
-    """Create new train loader with pseudo samples added."""
+def update_train_loader(train_loader, train_dataset, new_pseudo_samples, reload_source=None, args=None):
+    """Create new train loader with pseudo samples added.
+    reload_source: dataset unlabeled (transform train) để F1 đọc lại ảnh gốc."""
     import torch
-    
+
     if not new_pseudo_samples:
         return train_loader
-    
-    pseudo_dataset = create_pseudo_dataset(new_pseudo_samples)
+
+    pos_map = None
+    if reload_source is not None and args is not None:
+        pos_map = getattr(args, '_uq_pos_map', None)
+        if pos_map is None:
+            pos_map = _build_uq_position_map(reload_source)
+            args._uq_pos_map = pos_map
+    pseudo_dataset = create_pseudo_dataset(new_pseudo_samples, reload_source=reload_source, pos_map=pos_map)
+    if args is not None:
+        args.logger.info(f'[F1-PSEUDO] {type(pseudo_dataset).__name__}: {len(pseudo_dataset)} samples '
+                         f'({"reloaded from original images, real 2-view aug" if reload_source is not None else "v1: stored tensor duplicated"})')
+        if reload_source is not None:
+            try:
+                _it = pseudo_dataset[0]
+                _views = _it[0]
+                if isinstance(_views, (list, tuple)) and len(_views) >= 2:
+                    _diff = float((_views[0] - _views[1]).abs().mean())
+                    args.logger.info(f'[F1-PSEUDO] sanity: item0 has {len(_views)} views, '
+                                     f'mean |v0-v1| = {_diff:.4f} (>0 means real augmentation)')
+            except Exception as e:
+                args.logger.warning(f'[F1-PSEUDO] sanity check failed: {e}')
     
     # Get original labeled and unlabeled
     original_labeled = train_dataset.labelled_dataset
@@ -2092,7 +2554,85 @@ def count_pseudo_into(class_counts, pseudo_samples):
         class_counts[c] = class_counts.get(c, 0) + 1
 
 
-def audit_pseudo_samples(pseudo_samples, uq2true, num_labeled):
+def audit_pseudo_samples(pseudo_samples, uq2true, num_labeled, args=None):
+    """Wrapper: audit v1 + F3 (ánh xạ Hungarian cho dim novel) + F4 (rò rỉ theo
+    nhóm Many/Med/Few) + thống kê theo cửa (door). Mọi key v1 giữ nguyên."""
+    audit = _audit_pseudo_samples_v1(pseudo_samples, uq2true, num_labeled)
+    try:
+        audit.update(_audit_extra(pseudo_samples, uq2true, num_labeled, args))
+    except Exception as e:
+        if args is not None:
+            args.logger.warning(f'[PSEUDO AUDIT] extra audit failed: {e}')
+    return audit
+
+
+def _audit_extra(pseudo_samples, uq2true, num_labeled, args):
+    from collections import Counter, defaultdict
+    from scipy.optimize import linear_sum_assignment
+    out = {}
+    # ---- F3: dim novel không có tương ứng cố định với nhãn thật ----
+    # (a) purity theo dim: lớp thật chiếm đa số trong mỗi dim (không cần ánh xạ)
+    # (b) Hungarian 1-1 giữa dim novel và lớp thật trên chính các mẫu đã chọn
+    d2 = [(int(s['label']), uq2true.get(int(s['uq_idx']))) for s in pseudo_samples
+          if int(s['label']) >= num_labeled and uq2true.get(int(s['uq_idx'])) is not None]
+    out['n_novel_majority'] = 0
+    out['n_novel_hungarian'] = 0
+    out['novel_dim_purity'] = {}
+    if d2:
+        by_dim = defaultdict(Counter)
+        for dim, t in d2:
+            by_dim[dim][t] += 1
+        for dim, cnt in by_dim.items():
+            maj_t, maj_n = cnt.most_common(1)[0]
+            out['n_novel_majority'] += maj_n
+            out['novel_dim_purity'][int(dim)] = {'n': int(sum(cnt.values())), 'majority_true': int(maj_t),
+                                                 'purity': round(maj_n / sum(cnt.values()), 3),
+                                                 'majority_is_known': bool(maj_t < num_labeled)}
+        dims = sorted(by_dim)
+        trues = sorted({t for _, t in d2})
+        W = np.zeros((len(dims), len(trues)), dtype=int)
+        for i, dm in enumerate(dims):
+            for j, t in enumerate(trues):
+                W[i, j] = by_dim[dm][t]
+        r, c = linear_sum_assignment(W.max() - W)
+        out['n_novel_hungarian'] = int(W[r, c].sum())
+    # ---- F4: mẫu novel bị cửa known nuốt, tách theo nhóm tần suất ----
+    if args is not None:
+        from model.diagnostics import class_group_sets, group_of
+        groups = class_group_sets(args)
+        sw = Counter()
+        sel_by_kgroup = Counter()
+        wrong_by_kgroup = Counter()
+        for s in pseudo_samples:
+            lbl = int(s['label'])
+            t = uq2true.get(int(s['uq_idx']))
+            if t is None or lbl >= num_labeled:
+                continue
+            kg = group_of(lbl, groups)
+            sel_by_kgroup[kg] += 1
+            if t != lbl:
+                wrong_by_kgroup[kg] += 1
+            if t >= num_labeled:
+                sw[group_of(t, groups)] += 1
+        out['d1_swallowed_by_ugroup'] = dict(sw)
+        out['d1_selected_by_kgroup'] = dict(sel_by_kgroup)
+        out['d1_wrong_by_kgroup'] = dict(wrong_by_kgroup)
+    # ---- theo cửa ----
+    doors = defaultdict(lambda: {'n': 0, 'correct': 0, 'true_novel': 0, 'true_known': 0})
+    for s in pseudo_samples:
+        dname = s.get('door', 'known' if int(s['label']) < num_labeled else 'novel')
+        t = uq2true.get(int(s['uq_idx']))
+        doors[dname]['n'] += 1
+        if t is None:
+            continue
+        doors[dname]['correct'] += int(t == int(s['label']))
+        doors[dname]['true_novel'] += int(t >= num_labeled)
+        doors[dname]['true_known'] += int(t < num_labeled)
+    out['by_door'] = {k: dict(v) for k, v in doors.items()}
+    return out
+
+
+def _audit_pseudo_samples_v1(pseudo_samples, uq2true, num_labeled):
     """Classify each selected pseudo sample against its true label, both doors.
 
     Pseudo-labels are already class IDs (head dims), so no Hungarian is needed —
@@ -2233,6 +2773,17 @@ def log_pseudo_audit(audit, pseudo_iteration, target_class, args):
                "BIASED (10-30% wrong)" if pct_ok >= 70 else
                "HEAVILY BIASED (>30% wrong)")
     args.logger.info(f"    VERDICT D1: {verdict}")
+    # F4: tách theo nhóm tần suất
+    if audit.get('d1_selected_by_kgroup'):
+        args.logger.info(f"    F4 selected by known group: {audit['d1_selected_by_kgroup']} | "
+                         f"wrong by known group: {audit.get('d1_wrong_by_kgroup', {})}")
+    if audit.get('d1_swallowed_by_ugroup'):
+        args.logger.info(f"    F4 swallowed novel by U group: {audit['d1_swallowed_by_ugroup']}")
+    if audit.get('by_door'):
+        _bd = ' | '.join(f"{k}: n={v['n']} correct={_pct(v['correct'], v['n']):.0f}% "
+                         f"trueNovel={v['true_novel']} trueKnown={v['true_known']}"
+                         for k, v in sorted(audit['by_door'].items()))
+        args.logger.info(f"    By door: {_bd}")
 
     # ---- Direction 2: novel door (new; silent when known-only modes run) ----
     if d2 == 0:
@@ -2242,7 +2793,16 @@ def log_pseudo_audit(audit, pseudo_iteration, target_class, args):
         pct_leak = _pct(audit.get('n_known_leakage', 0), d2)
         pct_conf = _pct(audit.get('n_novel_confused', 0), d2)
         args.logger.info(f"  [D2 novel door] n={d2}")
-        args.logger.info(f"    Correct (novel==novel):    {audit.get('n_novel_correct', 0):4d}/{d2} = {pct_nok:5.1f}%")
+        args.logger.info(f"    Raw id match (dim==true):  {audit.get('n_novel_correct', 0):4d}/{d2} = {pct_nok:5.1f}%"
+                         f"   (chỉ có nghĩa với oracle; dim novel KHÔNG cố định với nhãn)")
+        args.logger.info(f"    F3 majority-purity:        {audit.get('n_novel_majority', 0):4d}/{d2} = "
+                         f"{_pct(audit.get('n_novel_majority', 0), d2):5.1f}%   | F3 Hungarian 1-1: "
+                         f"{audit.get('n_novel_hungarian', 0):4d}/{d2} = {_pct(audit.get('n_novel_hungarian', 0), d2):5.1f}%")
+        _pur = audit.get('novel_dim_purity', {}) or {}
+        if _pur:
+            _bad = [d for d, v in _pur.items() if v['purity'] < 0.7 or v['majority_is_known']]
+            args.logger.info(f"    F3 dims: {len(_pur)} used | purity<0.7 or majority-known: {len(_bad)} "
+                             f"{sorted(_bad)[:10]}")
         args.logger.info(f"    KNOWN leaked as novel:     {audit.get('n_known_leakage', 0):4d}/{d2} = {pct_leak:5.1f}%")
         args.logger.info(f"    NOVEL-vs-NOVEL confused:   {audit.get('n_novel_confused', 0):4d}/{d2} = {pct_conf:5.1f}%")
         if audit.get('known_leak_sources'):
@@ -2421,8 +2981,27 @@ def save_bias_evidence_chart(events, pseudo_iteration, args):
         return None
 
 
-if __name__ == "__main__":
+def check_spare_args(args, parser):
+    """Kiểm tra tổ hợp cờ SPARE / oracle; báo lỗi sớm thay vì chết giữa run."""
+    if args.pseudo_mode == 4 and not args.use_parts:
+        parser.error('--pseudo-mode 4 (SPARE) can --use-parts')
+    if args.pseudo_mode == 4 and not args.enable_pseudo_labeling:
+        parser.error('--pseudo-mode 4 can --enable-pseudo-labeling')
+    if args.spare_birth and args.pseudo_mode != 4:
+        parser.error('--spare-birth can --pseudo-mode 4')
+    if (args.proto_update == 'sumcount' or args.ownership) and not args.use_parts:
+        parser.error('--proto-update sumcount / --ownership can --use-parts')
+    if args.ownership and args.proto_update != 'sumcount':
+        parser.error('--ownership can --proto-update sumcount (Z tinh tu S, N)')
+    if args.oracle_reroute != 'off' and not args.enable_pseudo_labeling:
+        parser.error('--oracle-reroute can --enable-pseudo-labeling')
+    if args.pseudo_mode == 4 or args.oracle_reroute != 'off' or args.spare_birth:
+        # mẫu từ các cửa mới không mang tensor ảnh -> bắt buộc đọc lại ảnh gốc
+        args.pseudo_reload_aug = True
 
+
+def get_parser():
+    """Toàn bộ cờ dòng lệnh (tách ra hàm để tests/smoke_train_cpu.py dùng chung mặc định)."""
     parser = argparse.ArgumentParser()
     parser.add_argument('--batch-size', default=256, type=int)
     parser.add_argument('--num-workers', default=8, type=int)
@@ -2496,10 +3075,11 @@ if __name__ == "__main__":
     parser.add_argument('--stop-epoch', default=200, type=int)
     parser.add_argument('--imb-ratio', default=100, type=int)
     parser.add_argument("--enable-pseudo-labeling", action="store_true", default=False)
-    parser.add_argument("--pseudo-mode", type=int, default=1, choices=[0, 1, 2, 3],
+    parser.add_argument("--pseudo-mode", type=int, default=1, choices=[0, 1, 2, 3, 4],
                         help="0=tat cua known (chi novel, ablation sach cho novel-door), "
                              "1=best TRAIN-acc (Cach A, sach), 2=threshold rai deu, "
-                             "3=best conf unsupervised (Cach B, sach)")
+                             "3=best conf unsupervised (Cach B, sach), "
+                             "4=SPARE: moi lop known, phu quyet theo part (can --use-parts)")
     parser.add_argument("--confidence-threshold", type=float, default=0.9)
     parser.add_argument("--pseudo-conf-bar", type=float, default=0.5,
                         help="Mode 3: mau duoc tinh high-conf khi conf >= bar. "
@@ -2556,6 +3136,87 @@ if __name__ == "__main__":
     parser.add_argument("--ablate-adaptive-capacity", action="store_true", default=False, help="Disable distribution-adaptive gating")
     parser.add_argument("--ablate-concat-eval", action="store_true", default=False, help="Evaluate using CLS only instead of Concat (W2 baseline)")
 
+    # ---------------- SỬA NỀN (F1–F4) ----------------
+    parser.add_argument("--pseudo-reload-aug", action="store_true", default=False,
+                        help="F1: mẫu pseudo đọc lại ảnh gốc theo uq_idx với transform train "
+                             "(2 view augment thật) thay vì 1 tensor lưu sẵn nhân đôi. "
+                             "Tự bật khi dùng --pseudo-mode 4 / --oracle-reroute / --spare-birth.")
+    parser.add_argument("--kmeans-n-init", type=int, default=10,
+                        help="F2: số lần khởi tạo K-means khi test (code cũ = 1 với sklearn>=1.4).")
+    parser.add_argument("--eval-also-cls", action="store_true", default=False,
+                        help="F2: khi eval concat bật, chạy thêm K-means trên CLS-only để so.")
+
+    # ---------------- LOG / CHẨN ĐOÁN (Đường 2) ----------------
+    parser.add_argument("--debug-level", type=int, default=1, choices=[0, 1, 2],
+                        help="0 = log cũ; 1 = + tóm tắt epoch, chẩn đoán mỗi lần test, "
+                             "debug/events.jsonl; 2 = + thống kê tensor mỗi print_freq batch")
+    parser.add_argument("--debug-nan-stop", action="store_true", default=False,
+                        help="Dừng run ngay khi loss NaN/Inf (mặc định chỉ log [NAN-GUARD]).")
+    parser.add_argument("--diag-swallow", action="store_true", default=False,
+                        help="Mỗi lần test: đo tỉ lệ novel bị head nuốt trên D_U ([SWALLOW-HEAD]).")
+    parser.add_argument("--dump-feat-epochs", type=str, default="",
+                        help="VD '50,100,last': dump feature fp16 (labeled, D_U, test) vào "
+                             "<log_dir>/feats/feats_ep{E}.pt thay cho checkpoint nặng.")
+    parser.add_argument("--dump-attn", action="store_true", default=False,
+                        help="Dump thêm attention map của slot (cho visualize / hit-rate).")
+    parser.add_argument("--save-slim-ckpt", action="store_true", default=False,
+                        help="Lưu checkpoint gọn (chỉ tham số được train) ở các epoch dump "
+                             "và cuối run: <model_dir>/model_slim_ep{E}.pt.")
+    parser.add_argument("--final-eval-on", type=str, default="best", choices=["best", "last"],
+                        help="final_report: best = nạp ckpt tốt nhất trên test (v1); last = trọng số "
+                             "epoch cuối (giao thức của plan). --no-full-ckpt tự chuyển sang last.")
+    parser.add_argument("--no-full-ckpt", action="store_true", default=False,
+                        help="Không lưu model_last.pt / model_epoch*.pt / model_best_unlabeled.pt "
+                             "(tiết kiệm ổ đĩa khi đã có slim ckpt + feature dump).")
+
+    # ---------------- T0.8: ORACLE (dùng nhãn thật, chỉ chẩn đoán) ----------------
+    parser.add_argument("--oracle-reroute", type=str, default="off", choices=["off", "perfect", "noisy"])
+    parser.add_argument("--oracle-recall", type=float, default=0.3)
+    parser.add_argument("--oracle-false-frac", type=float, default=0.3)
+    parser.add_argument("--oracle-cap", type=int, default=20, help="tối đa mẫu / lớp novel / vòng")
+    parser.add_argument("--oracle-seed", type=int, default=0)
+
+    # ---------------- SPARE tầng A ----------------
+    parser.add_argument("--proto-update", type=str, default="ema", choices=["ema", "sumcount"],
+                        help="ema = v1; sumcount = tổng/đếm kiểu e-means (chỉ mẫu labeled + đã promote)")
+    parser.add_argument("--sumcount-gamma", type=float, default=0.5,
+                        help="hệ số quên mỗi epoch của S, N (1.0 = không quên)")
+    parser.add_argument("--proto-start-epoch", type=int, default=30,
+                        help="epoch bắt đầu cập nhật prototype (v1 = 30)")
+    parser.add_argument("--ownership", action="store_true", default=False,
+                        help="thay sigmoid gate + L_gate/L_cap bằng trọng số eps+Z và prototype mượn anh em")
+    parser.add_argument("--own-k0", type=float, default=5.0, help="độ co phương sai về trung bình chung")
+    parser.add_argument("--own-eps", type=float, default=0.1, help="trọng số sàn của slot")
+    parser.add_argument("--own-refresh-iters", type=int, default=20,
+                        help="tính lại Z sau mỗi bao nhiêu batch (ngoài đầu mỗi epoch)")
+    parser.add_argument("--spare-alpha", type=float, default=0.05, help="mức FPR mục tiêu của phủ quyết")
+    parser.add_argument("--spare-tau-inflate", type=float, default=1.0,
+                        help="nhân ngưỡng tau (>1 nếu null từ labeled quá chặt)")
+    parser.add_argument("--spare-score", type=str, default="max", choices=["max", "mean"],
+                        help="gộp z theo slot: max (SPARE) hoặc mean (ablation)")
+    parser.add_argument("--spare-conf-bar", type=float, default=-1.0,
+                        help="ngưỡng confidence (softmax(logit/0.1)) của ứng viên; <0 = k/C theo --pseudo-bar-k. "
+                             "Dùng chung cho --oracle-reroute.")
+    parser.add_argument("--spare-cap", type=int, default=30, help="tối đa mẫu nhận / lớp / vòng")
+    parser.add_argument("--spare-max-total", type=int, default=600, help="tối đa mẫu nhận / vòng")
+    parser.add_argument("--spare-stats-include-pseudo", action="store_true", default=False,
+                        help="dựng thống kê kiểm định từ cả mẫu đã promote (mặc định: chỉ labeled gốc)")
+
+    # ---------------- SPARE tầng B ----------------
+    parser.add_argument("--spare-birth", action="store_true", default=False,
+                        help="gom mẫu bị phủ quyết thành lớp con ở dim novel trống (cần --pseudo-mode 4)")
+    parser.add_argument("--spare-birth-gamma", type=float, default=0.5, help="cos tối thiểu giữa hướng lệch")
+    parser.add_argument("--spare-birth-min", type=int, default=5, help="số mẫu tối thiểu của 1 nhóm")
+    parser.add_argument("--spare-birth-persist", type=int, default=2,
+                        help="nhóm phải xuất hiện bao nhiêu vòng liên tiếp (1 = không cần)")
+    parser.add_argument("--spare-max-births", type=int, default=10, help="tối đa lớp sinh / vòng")
+    return parser
+
+
+if __name__ == "__main__":
+
+    parser = get_parser()
+
     # ----------------------
     # INIT
     # ----------------------
@@ -2567,6 +3228,8 @@ if __name__ == "__main__":
     if args.config_file != '':
         with open('configs/' + args.config_file, 'r') as f:
             args = parser.parse_args(f.read().split())
+
+    check_spare_args(args, parser)
 
 
     device = torch.device('cuda:0')
@@ -2718,8 +3381,21 @@ if __name__ == "__main__":
     cl_backbone = cl_backbone.to(device)
     cl_head = cl_head.to(device)
     
-    train_dual(ce_backbone, ce_head, cl_backbone, cl_head, train_loader, test_loader_labelled, args,
-               unlabeled_train_eval_loader=train_unlabelled_test_trans_loader)
+    try:
+        train_dual(ce_backbone, ce_head, cl_backbone, cl_head, train_loader, test_loader_labelled, args,
+                   unlabeled_train_eval_loader=train_unlabelled_test_trans_loader,
+                   labeled_eval_loader=train_labelled_test_trans_loader)
+    except Exception:
+        # Ghi traceback đầy đủ vào log.txt + CRASH.txt để debug sau (run trên server/Kaggle).
+        import traceback
+        _tb = traceback.format_exc()
+        try:
+            args.logger.error('[CRASH] train_dual raised:\n' + _tb)
+            with open(os.path.join(args.log_dir, 'CRASH.txt'), 'w', encoding='utf-8') as _f:
+                _f.write(f'epoch={getattr(args, "current_epoch", "?")}\n{_tb}')
+        except Exception:
+            print(_tb)
+        raise
 
 
 

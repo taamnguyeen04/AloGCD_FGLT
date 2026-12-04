@@ -24,13 +24,22 @@ def load_backbone_and_parts(ckpt_path, backbone_name='dinov2_vitb14', device='cp
     from model.backbone import load_backbone
     from model.part_modules import LatentPartModule, PartPrototypeBank
 
-    ckpt = torch.load(ckpt_path, map_location='cpu')
-    backbone = load_backbone(backbone_name, pretrained=False)
+    ckpt = torch.load(ckpt_path, map_location='cpu', weights_only=False)
+    slim = bool(ckpt.get('slim', False))
+    # Checkpoint gọn (--save-slim-ckpt) chỉ chứa tham số được train -> cần trọng số
+    # DINOv2 gốc làm nền rồi nạp đè (strict=False).
+    backbone = load_backbone(backbone_name, pretrained=slim)
     loaded_from = None
     for key in ('cl_backbone', 'ce_backbone'):
         if ckpt.get(key) is not None:
-            backbone.load_state_dict(ckpt[key], strict=True)
-            loaded_from = key
+            if slim:
+                missing, unexpected = backbone.load_state_dict(ckpt[key], strict=False)
+                if unexpected:
+                    raise KeyError(f'{ckpt_path}: unexpected keys in slim {key}: {unexpected[:5]}')
+                loaded_from = key + ' (slim: trainable params over pretrained)'
+            else:
+                backbone.load_state_dict(ckpt[key], strict=True)
+                loaded_from = key
             break
     if loaded_from is None:
         raise KeyError(f'{ckpt_path}: no cl_backbone/ce_backbone found.')

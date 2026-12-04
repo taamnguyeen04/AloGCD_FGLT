@@ -453,18 +453,16 @@ def forward_backbone_tokens(backbone: Any, images: torch.Tensor, grad_from_block
     return cls, patches, x
 
 
-_BLOCK_IDX_RE = re.compile(r"\.(\d+)(?=\.|$)")
+_BLOCK_IDX_RE = re.compile(r"(?:^|\.)blocks?\.(?:\d+\.)?(\d+)(?=\.|$)")
 
 
 def parse_block_index(param_name: str) -> int | None:
     """Return the transformer block index for a param name, or None."""
-    if "block" not in param_name:
-        return None
-    matches = _BLOCK_IDX_RE.findall(param_name)
-    if not matches:
+    match = _BLOCK_IDX_RE.search(param_name)
+    if not match:
         return None
     try:
-        return int(matches[-1])
+        return int(match.group(1))
     except ValueError:
         return None
 
