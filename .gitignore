@@ -56,7 +56,6 @@ exp/
 *.pot
 
 # Django stuff:
-*.log
 local_settings.py
 db.sqlite3
 db.sqlite3-journal
@@ -432,3 +431,4 @@ dev_outputs
 paper
 build_kaggle_kernel/
 dinov2_offline/
+!log/*.log
