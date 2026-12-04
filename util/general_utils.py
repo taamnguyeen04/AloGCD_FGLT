@@ -3,7 +3,39 @@ import torch
 import inspect
 
 from datetime import datetime
-from loguru import logger
+try:
+    from loguru import logger
+except ImportError:
+    import logging as _logging
+
+    class _StdlibLogger:
+        """Minimal drop-in fallback when loguru is unavailable (e.g. offline Kaggle)."""
+        def __init__(self):
+            self._log = _logging.getLogger('bacon')
+            self._log.setLevel(_logging.INFO)
+            if not self._log.handlers:
+                h = _logging.StreamHandler()
+                h.setFormatter(_logging.Formatter('%(asctime)s | %(levelname)-8s | %(message)s'))
+                self._log.addHandler(h)
+
+        def add(self, path, *args, **kwargs):
+            fh = _logging.FileHandler(path, encoding='utf-8')
+            fh.setFormatter(_logging.Formatter('%(asctime)s | %(levelname)-8s | %(message)s'))
+            self._log.addHandler(fh)
+
+        def info(self, msg, *args, **kwargs):
+            self._log.info(str(msg).format(*args, **kwargs) if (args or kwargs) else msg)
+
+        def warning(self, msg, *args, **kwargs):
+            self._log.warning(str(msg).format(*args, **kwargs) if (args or kwargs) else msg)
+
+        def error(self, msg, *args, **kwargs):
+            self._log.error(str(msg).format(*args, **kwargs) if (args or kwargs) else msg)
+
+        def debug(self, msg, *args, **kwargs):
+            self._log.debug(str(msg).format(*args, **kwargs) if (args or kwargs) else msg)
+
+    logger = _StdlibLogger()
 # from torch.utils.tensorboard import SummaryWriter
 
 class AverageMeter(object):
@@ -84,10 +116,19 @@ def init_experiment(args, runner_name=None, exp_id=None):
 
     print(f'Experiment saved to: {args.log_dir}')
 
-    from torch.utils.tensorboard import SummaryWriter
     if not os.path.exists(tensorboard_dir):
         os.makedirs(tensorboard_dir)
-    args.writer = SummaryWriter(log_dir=tensorboard_dir)
+    try:
+        from torch.utils.tensorboard import SummaryWriter
+        args.writer = SummaryWriter(log_dir=tensorboard_dir)
+    except Exception:
+        class _NoOpWriter:
+            def add_scalar(self, *a, **k): pass
+            def add_scalars(self, *a, **k): pass
+            def add_hparams(self, *a, **k): pass
+            def flush(self): pass
+            def close(self): pass
+        args.writer = _NoOpWriter()
 
     hparam_dict = {}
 

@@ -521,15 +521,29 @@ def main():
     run_name = args.run_name or auto_run_name(args.dataset_name, args.config, args.imb_ratio)
     exp_root = str(Path(args.exp_root_base) / run_name)
 
-    # ---- pip guard (only inside Kaggle; avoids side effects in local dry-runs) ----
+    # ---- pip guard (only inside Kaggle when PyPI is reachable; avoids 30s retry hang offline) ----
     on_kaggle = KAGGLE_INPUT.exists()
     if on_kaggle:
+        missing_pkgs = []
         for module, pkg in (("loguru", "loguru"), ("tensorboard", "tensorboard")):
             try:
                 __import__(module)
             except ImportError:
-                print(f"[pip-guard] installing {pkg} ...", flush=True)
-                subprocess.run([sys.executable, "-m", "pip", "install", "-q", pkg], check=False)
+                missing_pkgs.append(pkg)
+        if missing_pkgs:
+            import socket
+            pypi_ok = False
+            try:
+                socket.create_connection(("pypi.org", 443), timeout=2.0).close()
+                pypi_ok = True
+            except OSError:
+                pass
+            if pypi_ok:
+                for pkg in missing_pkgs:
+                    print(f"[pip-guard] installing {pkg} ...", flush=True)
+                    subprocess.run([sys.executable, "-m", "pip", "install", "-q", pkg], check=False)
+            else:
+                print(f"[pip-guard] offline (pypi.org unreachable) -> skipping pip install for {missing_pkgs} (using built-in fallbacks)", flush=True)
 
     # ---- locate dataset + set env roots ----
     env = os.environ.copy()
