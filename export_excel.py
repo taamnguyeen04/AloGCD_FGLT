@@ -42,12 +42,16 @@ DATASETS = [
     ("cub", "CUB-200-2011", ["cub", "cub200"]),
     ("car", "Stanford Cars", ["car", "cars", "scars", "stanford_cars"]),
     ("air", "FGVC Aircraft", ["air", "aircraft", "fgvc_aircraft"]),
+    ("cifar100", "CIFAR-100", ["cifar100", "cifar-100"]),
+    ("imagenet100", "ImageNet-100", ["imagenet100", "imagenet-100", "imagenet"]),
 ]
 
 DATASET_MAP = {
     "cub": "cub", "cub200": "cub",
     "car": "car", "cars": "car", "scars": "car", "stanford_cars": "car",
     "air": "air", "aircraft": "air", "fgvc_aircraft": "air",
+    "cifar100": "cifar100", "cifar-100": "cifar100",
+    "imagenet100": "imagenet100", "imagenet-100": "imagenet100", "imagenet": "imagenet100",
 }
 
 IMB_RATIOS = ["imb20", "imb50", "imb100"]
