@@ -174,6 +174,28 @@ def _safe_clean_staging_dir(staging_dir: Path) -> None:
     staging_dir.mkdir(parents=True, exist_ok=True)
 
 
+_SPARE_DIAG = (
+    "--diag-swallow --dump-feat-epochs 50,100,last --save-slim-ckpt "
+    "--no-full-ckpt --test-freq 10 --kmeans-n-init 10 --final-eval-on last"
+)
+_SPARE_NOVEL = (
+    "--max-novel-iterations 6 --novel-max-samples 200 "
+    "--novel-jaccard-th 0.6 --novel-agree-th 0.7 --novel-min-size 10"
+)
+_SPARE_PRESETS = {
+    "t09_bacon": {"config": "Base", "teacher": False, "extra": _SPARE_DIAG},
+    "t09_teacher": {"config": "Base", "teacher": True, "extra": _SPARE_DIAG},
+    "t09_v1full": {"config": "Full", "teacher": True, "extra": f"{_SPARE_DIAG} {_SPARE_NOVEL} --eval-also-cls"},
+    "t08_perfect": {"config": "Full", "teacher": True, "extra": f"{_SPARE_DIAG} {_SPARE_NOVEL} --oracle-reroute perfect"},
+    "t08_noisy": {"config": "Full", "teacher": True, "extra": f"{_SPARE_DIAG} {_SPARE_NOVEL} --oracle-reroute noisy --oracle-recall 0.3 --oracle-false-frac 0.3"},
+    "a0": {"config": "Full", "teacher": True, "extra": f"{_SPARE_DIAG} {_SPARE_NOVEL} --pseudo-reload-aug"},
+    "a1": {"config": "Full", "teacher": True, "extra": f"{_SPARE_DIAG} {_SPARE_NOVEL} --pseudo-reload-aug --proto-update sumcount"},
+    "a2": {"config": "Full", "teacher": True, "extra": f"{_SPARE_DIAG} {_SPARE_NOVEL} --pseudo-reload-aug --proto-update sumcount --ownership"},
+    "a3": {"config": "Full", "teacher": True, "extra": f"{_SPARE_DIAG} {_SPARE_NOVEL} --pseudo-reload-aug --proto-update sumcount --ownership --pseudo-mode 4"},
+    "b1": {"config": "Full", "teacher": True, "extra": f"{_SPARE_DIAG} {_SPARE_NOVEL} --pseudo-reload-aug --proto-update sumcount --ownership --pseudo-mode 4 --spare-birth"},
+}
+
+
 def main():
     parser = argparse.ArgumentParser(description="Push BaCon (model/bacon.py, modal parity) training job to Kaggle GPU")
     parser.add_argument("--baseline", choices=["bacon", "simgcd"], default="bacon",
@@ -222,8 +244,21 @@ def main():
     parser.add_argument("--dataset-slug", "--dataset_slug", dest="dataset_slug", type=str, default="nguyntrnminhtm/gcd-data")
     parser.add_argument("--extra-datasets", "--extra_datasets", dest="extra_datasets", type=str, default=None,
                         help="Comma-separated additional Kaggle dataset slugs (e.g. nguyeentaam/dinov2-offline-bundle)")
+    parser.add_argument("--spare-preset", "--spare_preset", dest="spare_preset",
+                        choices=list(_SPARE_PRESETS), default=None,
+                        help="Preset SPARE/diag flags without quoting --extra-args")
     parser.add_argument("--dry-run", "--dry_run", dest="dry_run", action="store_true", help="Build kernel locally without pushing")
     args = parser.parse_args()
+    if args.spare_preset:
+        preset = _SPARE_PRESETS[args.spare_preset]
+        args.config = preset["config"]
+        args.use_momentum_teacher = preset["teacher"]
+        args.early_stop_patience = 0
+        args.extra_args = f"{preset['extra']} {args.extra_args}".strip()
+        if not args.exp_name_suffix:
+            args.exp_name_suffix = (
+                f"{args.spare_preset}_s{args.seed}" if args.seed >= 0 else args.spare_preset
+            )
     name_map = {
         "car": "cars", "scars": "cars", "air": "aircraft", "fgvc_aircraft": "aircraft",
         "cub200": "cub", "herbarium": "herbarium19", "herb19": "herbarium19",
