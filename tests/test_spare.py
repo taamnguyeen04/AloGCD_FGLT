@@ -241,5 +241,55 @@ class TestBank(unittest.TestCase):
         self.assertEqual(float(bank.own_has[4]), 0.0)
 
 
+
+class TestRound2(unittest.TestCase):
+    """Đợt 2: tập giữ ngoài (split-conformal), tách nhóm sinh lớp."""
+
+    def test_split_labeled_holdout(self):
+        from model.spare import split_labeled_holdout
+
+        class DS:
+            def __init__(self):
+                self.targets = [0] * 5 + [1] * 2 + [2] * 3
+                self.uq_idxs = list(range(100, 110))
+                self.transform = 'train'
+
+            def __getitem__(self, i):
+                return self.transform, self.targets[i], self.uq_idxs[i]
+
+        base = DS()
+        tr, ho, info = split_labeled_holdout(base, per_class=1, min_n=3, seed=0)
+        self.assertEqual(info['n_holdout'], 2)            # lớp 0 và 2 (lớp 1 chỉ có 2 mẫu)
+        self.assertEqual(len(tr) + len(ho), 10)
+        self.assertFalse(set(tr.uq_idxs.tolist()) & set(ho.uq_idxs.tolist()))
+        ho.transform = 'test'                             # không được rò sang tập train
+        self.assertEqual(tr.transform, 'train')
+        self.assertEqual(ho[0][0], 'test')
+        self.assertEqual(sorted(set(ho.targets)), [0, 2])
+
+    def test_conformal_tau_coverage(self):
+        from model.spare import calibrate_tau_holdout
+        cent, g = make_classes(C=5)
+        n_tr = [40, 30, 20, 10, 6]
+        r = torch.cat([sample(cent, c, n, g) for c, n in enumerate(n_tr)])
+        y = torch.cat([torch.full((n,), c) for c, n in enumerate(n_tr)])
+        S, N = class_sums(r, y, 5)
+        own = ownership_from_stats(S, N, n_distinct=N)
+        cal = torch.cat([sample(cent, c, 20, g) for c in range(5)])
+        cy = torch.arange(5).repeat_interleave(20)
+        tau, vals, n = calibrate_tau_holdout(cal, cy, own, alpha=0.1)
+        self.assertEqual(n, 100)
+        fresh = torch.cat([sample(cent, c, 400, g) for c in range(5)])
+        fy = torch.arange(5).repeat_interleave(400)
+        fpr = float((part_scores(fresh, fy, own)['T'] > tau).float().mean())
+        self.assertLess(fpr, 0.2, fpr)                    # ~alpha (+ sai số mẫu)
+
+    def test_split_members_kmeans(self):
+        from model.spare import split_members_kmeans
+        X = torch.cat([torch.randn(6, 8) + 5, torch.randn(6, 8) - 5])
+        parts = split_members_kmeans(X, list(range(100, 112)), k=2, seed=0)
+        self.assertEqual(sorted(len(p) for p in parts), [6, 6])
+        self.assertEqual(sorted(sum(parts, [])), list(range(100, 112)))
+
 if __name__ == '__main__':
     unittest.main()

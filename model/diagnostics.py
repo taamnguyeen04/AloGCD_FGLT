@@ -432,8 +432,16 @@ def oracle_reroute(outU, known_selected, used_uq, uq2true, args, epoch, conf_bar
     sw_capped = np.array([i for v in by_cls.values() for i in v], dtype=int)
     if mode == 'noisy' and len(sw_capped):
         rec_frac = float(getattr(args, 'oracle_recall', 0.3))
-        n_c = int(round(rec_frac * len(sw_capped)))
-        caught = rng.choice(sw_capped, size=n_c, replace=False) if n_c > 0 else np.array([], dtype=int)
+        # Mỗi mẫu bị nuốt chỉ được "bốc thăm" 1 lần trong cả run -> recall tích luỹ ~ rec_frac.
+        # (Bản đầu bốc lại mỗi vòng nên recall tích luỹ lên ~82% — lộ nhãn quá nhiều.)
+        seen = getattr(args, '_oracle_seen', None)
+        if seen is None:
+            seen = set()
+            args._oracle_seen = seen
+        fresh = np.array([i for i in sw_capped if int(uq[i]) not in seen], dtype=int)
+        seen.update(int(uq[i]) for i in fresh)
+        n_c = int(round(rec_frac * len(fresh)))
+        caught = rng.choice(fresh, size=n_c, replace=False) if n_c > 0 else np.array([], dtype=int)
         ff = float(getattr(args, 'oracle_false_frac', 0.3))
         n_false = int(round(ff / max(1e-6, 1 - ff) * len(caught)))
         n_false = min(n_false, len(kn))
@@ -450,7 +458,11 @@ def oracle_reroute(outU, known_selected, used_uq, uq2true, args, epoch, conf_bar
                         'uq_idx': int(uq[i]), 'door': 'oracle_false'})
     flagged = {s['uq_idx'] for s in samples}
     kept = [s for s in known_selected if int(s['uq_idx']) not in flagged]
+    if mode == 'noisy':
+        tot = getattr(args, '_oracle_caught_total', 0) + int(len(caught))
+        args._oracle_caught_total = tot
     rec = {'mode': mode, 'n_cand': int(cand.sum()), 'n_swallowed_cand': int(len(sw)),
+           'caught_total': int(getattr(args, '_oracle_caught_total', 0)),
            'n_swallowed_capped': int(len(sw_capped)), 'n_caught': int(len(caught)),
            'n_false_flags': int(len(false)),
            'n_removed_from_known': int(len(known_selected) - len(kept)),
@@ -459,5 +471,6 @@ def oracle_reroute(outU, known_selected, used_uq, uq2true, args, epoch, conf_bar
         f"[ORACLE-{mode.upper()}] ep{epoch}: cand={rec['n_cand']} swallowed={rec['n_swallowed_cand']} "
         f"(capped {rec['n_swallowed_capped']}, cap/class={cap}) -> caught={rec['n_caught']} "
         f"false-flags={rec['n_false_flags']} | removed from known door={rec['n_removed_from_known']} "
-        f"| novel classes hit={rec['n_novel_classes_hit']}")
+        f"| novel classes hit={rec['n_novel_classes_hit']}"
+        + (f" | caught so far={rec['caught_total']}" if mode == 'noisy' else ''))
     return kept, samples, rec

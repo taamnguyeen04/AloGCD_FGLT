@@ -213,6 +213,29 @@ CONFIGS = {
         '--pseudo-mode', '4', '--proto-update', 'sumcount', '--ownership', '--spare-alpha', '0.3',
         '--spare-birth', '--spare-birth-min', '2', '--spare-birth-persist', '1',
         '--spare-birth-gamma', '0.0', '--no-full-ckpt', '--spare-cap', '5', '--pseudo-bar-k', '0.5'],
+    # ---- đợt 2 ----
+    # F5 (cửa novel không cần head) + F6 (mode 1 xoay vòng)
+    'v1_f5f6': BASE + PSEUDO + NOVEL + PARTS + ['--pseudo-mode', '1', '--novel-assign', 'free',
+                                               '--mode1-tiebreak', 'rotate', '--use-momentum-teacher'],
+    # mode 4 + hiệu chỉnh split-conformal + F5
+    'spare_cal': BASE + PSEUDO + NOVEL + PARTS + [
+        '--pseudo-mode', '4', '--proto-update', 'sumcount', '--ownership', '--novel-assign', 'free',
+        '--calib-holdout-per-class', '1', '--spare-calib', 'holdout', '--spare-alpha', '0.3',
+        '--pseudo-bar-k', '0.5'],
+    # sinh lớp có tách nhóm + oracle purify
+    'spare_b2_purify': BASE + PSEUDO + PARTS + [
+        '--pseudo-mode', '4', '--proto-update', 'sumcount', '--ownership', '--spare-alpha', '0.3',
+        '--spare-birth', '--spare-birth-min', '2', '--spare-birth-persist', '1', '--spare-birth-gamma', '0.0',
+        '--spare-birth-split-size', '4', '--oracle-reroute', 'purify', '--pseudo-bar-k', '0.5',
+        '--calib-holdout-per-class', '1', '--spare-calib', 'holdout'],
+    # sinh lớp có tách nhóm lớn bằng k-means (không oracle)
+    'spare_b2_split': BASE + PSEUDO + PARTS + [
+        '--pseudo-mode', '4', '--proto-update', 'sumcount', '--ownership', '--spare-alpha', '0.3',
+        '--spare-birth', '--spare-birth-min', '2', '--spare-birth-persist', '1', '--spare-birth-gamma', '0.0',
+        '--spare-birth-split-size', '3', '--pseudo-bar-k', '0.5'],
+    # oracle veto (detector hoàn hảo)
+    'oracle_veto': BASE + PSEUDO + PARTS + ['--pseudo-mode', '4', '--oracle-reroute', 'veto',
+                                            '--pseudo-bar-k', '0.5'],
 }
 
 
@@ -245,6 +268,13 @@ def build_and_run(name, cli, exp_root):
     lab = FakeDataset(*L, transform=train_t)
     unl = ConcatDataset([FakeDataset(*UK, transform=train_t), FakeDataset(*UU, transform=train_t)])
     train_dataset = MergedDataset(lab, unl)
+    calib_ds = None
+    if args.calib_holdout_per_class > 0:      # giống __main__ của bacon.py
+        from model.spare import split_labeled_holdout
+        train_dataset.labelled_dataset, calib_ds, info = split_labeled_holdout(
+            train_dataset.labelled_dataset, args.calib_holdout_per_class, args.calib_holdout_min_n, seed=12345)
+        args.logger.info(f"[HOLDOUT] calibration split: {info}")
+        lab = train_dataset.labelled_dataset
     test_ds = FakeDataset(*T, transform=test_t)
 
     from copy import deepcopy
@@ -266,6 +296,12 @@ def build_and_run(name, cli, exp_root):
     all_loader = DataLoader(tr_all, batch_size=64, shuffle=False)
     lab_loader = DataLoader(tr_lab, batch_size=64, shuffle=False)
     unl_loader = DataLoader(tr_unl, batch_size=64, shuffle=False)
+    calib_loader = None
+    if calib_ds is not None:
+        cal = deepcopy(calib_ds)
+        cal.transform = test_t
+        calib_loader = DataLoader(cal, batch_size=64, shuffle=False)
+        assert train_dataset.labelled_dataset.transform is not test_t, 'holdout transform leaked into train'
 
     # biến global mà bacon.py dùng
     B.args = args
@@ -285,7 +321,8 @@ def build_and_run(name, cli, exp_root):
     cl_backbone = deepcopy(backbone)
     ce_backbone = deepcopy(backbone)
     B.train_dual(ce_backbone, ce_head, cl_backbone, cl_head, train_loader, test_loader, args,
-                 unlabeled_train_eval_loader=unl_loader, labeled_eval_loader=lab_loader)
+                 unlabeled_train_eval_loader=unl_loader, labeled_eval_loader=lab_loader,
+                 calib_eval_loader=calib_loader)
     return args
 
 
@@ -306,8 +343,18 @@ def check_outputs(name, args):
             must.append('[DBG-BORN]')
     if getattr(args, 'ownership', False):
         must.append('[DBG-OWN]')
-    if getattr(args, 'oracle_reroute', 'off') != 'off':
+    if getattr(args, 'oracle_reroute', 'off') in ('perfect', 'noisy', 'veto'):
         must.append('[ORACLE-')
+    if getattr(args, 'calib_holdout_per_class', 0) > 0:
+        must.append('[HOLDOUT]')
+        if getattr(args, 'pseudo_mode', 1) == 4:
+            must.append('[SPARE-CALIB-HOLDOUT]')
+    if getattr(args, 'novel_assign', 'head') == 'free' and getattr(args, 'enable_novel_pseudo', False):
+        must.append('assign=free')
+    if getattr(args, 'mode1_tiebreak', 'first') == 'rotate':
+        must.append('[MODE 1-ROTATE]')
+    if getattr(args, 'spare_birth_split_size', 0) > 0 or getattr(args, 'oracle_reroute', 'off') == 'purify':
+        must.append('[SPARE-BIRTH-SPLIT]')
     if getattr(args, 'pseudo_reload_aug', False):
         must.append('[F1-PSEUDO] sanity')
     if getattr(args, 'eval_also_cls', False):

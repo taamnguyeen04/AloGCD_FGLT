@@ -2,7 +2,7 @@
 # Lệnh chạy các thí nghiệm của plan SPARE (CUB-LT IR10). Chạy từ GỐC repo.
 # Dùng:  bash scripts/run_spare_experiments.sh <tên> [seed]
 #   tên: t09_bacon | t09_bacon_teacher | t09_v1full | t08_perfect | t08_noisy |
-#        a0 | a1 | a2 | a3 | b1 | smoke
+#        a0 | a1 | a2 | a3 | b1 | r2_v1fix | r2_a3cal | r2_b2 | t08_veto | t08_purify | smoke
 # Ví dụ: bash scripts/run_spare_experiments.sh t09_v1full 0
 #
 # Ghi chú:
@@ -30,6 +30,9 @@ NOVEL="--enable-novel-pseudo --novel-warmup-epoch 50 --novel-update-freq 10 --ma
  --novel-max-samples 200 --novel-jaccard-th 0.6 --novel-agree-th 0.7 --novel-min-size 10"
 PARTS="--use-parts --num-slots 3"
 V1_FULL="${PSEUDO} --pseudo-mode 1 ${NOVEL} ${PARTS} ${TEACHER}"
+# đợt 2: cửa novel không cần head (F5), min-size 6, tập giữ ngoài 1 mẫu/lớp cho mọi run
+R2="--pseudo-reload-aug --novel-assign free --novel-min-size 6 --calib-holdout-per-class 1"
+R2S="--proto-update sumcount --ownership --pseudo-mode 4 --spare-calib holdout"
 FIX="--pseudo-reload-aug"                                   # F1 (F2 = --kmeans-n-init 10 ở BASE)
 
 run() { echo ">>> python -m model.bacon $*"; if [ -n "${DRYRUN:-}" ]; then return 0; fi; python -m model.bacon "$@"; }
@@ -52,6 +55,14 @@ case "$NAME" in
   # ---------------- Tầng B ----------------
   b1)  run $BASE $DIAG $V1_FULL $FIX --proto-update sumcount --ownership --pseudo-mode 4 \
            --spare-birth --exp-name B1_birth_s${SEED} ;;
+  # ---------------- Đợt 2 (04/12): F5 + F6 + tập giữ ngoài; giống preset trong kaggle_push.py ----------------
+  r2_v1fix)   run $BASE $DIAG $V1_FULL $R2 --mode1-tiebreak rotate --exp-name R2_v1fix_s${SEED} ;;
+  r2_a3cal)   run $BASE $DIAG $V1_FULL $R2 $R2S --exp-name R2_a3cal_s${SEED} ;;
+  r2_b2)      run $BASE $DIAG $V1_FULL $R2 $R2S --spare-birth --spare-birth-split-size 12 \
+                  --spare-max-births 20 --exp-name R2_b2_s${SEED} ;;
+  t08_veto)   run $BASE $DIAG $V1_FULL $R2 $R2S --oracle-reroute veto --exp-name T08_veto_s${SEED} ;;
+  t08_purify) run $BASE $DIAG $V1_FULL $R2 $R2S --spare-birth --spare-max-births 20 \
+                  --oracle-reroute purify --exp-name T08_purify_s${SEED} ;;
   # ---------------- kiểm tra code trên CPU (không cần GPU / dữ liệu) ----------------
   smoke) python tests/test_spare.py && python tests/smoke_train_cpu.py ;;
   *) echo "không biết thí nghiệm: $NAME"; exit 1 ;;

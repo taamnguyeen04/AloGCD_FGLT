@@ -184,6 +184,12 @@ _SPARE_NOVEL = (
     "--max-novel-iterations 6 --novel-max-samples 200 "
     "--novel-jaccard-th 0.6 --novel-agree-th 0.7 --novel-min-size 10"
 )
+_SPARE_NOVEL2 = (
+    "--max-novel-iterations 6 --novel-max-samples 200 "
+    "--novel-jaccard-th 0.6 --novel-min-size 6 --novel-assign free"
+)
+_R2_BASE = "--pseudo-reload-aug --calib-holdout-per-class 1"
+_R2_SPARE = "--proto-update sumcount --ownership --pseudo-mode 4 --spare-calib holdout"
 _SPARE_PRESETS = {
     "t09_bacon": {"config": "Base", "teacher": False, "extra": _SPARE_DIAG},
     "t09_teacher": {"config": "Base", "teacher": True, "extra": _SPARE_DIAG},
@@ -195,6 +201,13 @@ _SPARE_PRESETS = {
     "a2": {"config": "Full", "teacher": True, "extra": f"{_SPARE_DIAG} {_SPARE_NOVEL} --pseudo-reload-aug --proto-update sumcount --ownership"},
     "a3": {"config": "Full", "teacher": True, "extra": f"{_SPARE_DIAG} {_SPARE_NOVEL} --pseudo-reload-aug --proto-update sumcount --ownership --pseudo-mode 4"},
     "b1": {"config": "Full", "teacher": True, "extra": f"{_SPARE_DIAG} {_SPARE_NOVEL} --pseudo-reload-aug --proto-update sumcount --ownership --pseudo-mode 4 --spare-birth"},
+    # ---- đợt 2 (04/12): F5 cửa novel không cần head, F6 mode 1 xoay vòng, tập giữ ngoài để hiệu chỉnh ----
+    # Mọi run đợt 2 đều giữ ngoài 1 mẫu/lớp (lớp >= 3 mẫu) để tập labeled giống nhau giữa các run.
+    "r2_v1fix": {"config": "Full", "teacher": True, "extra": f"{_SPARE_DIAG} {_SPARE_NOVEL2} {_R2_BASE} --mode1-tiebreak rotate"},
+    "r2_a3cal": {"config": "Full", "teacher": True, "extra": f"{_SPARE_DIAG} {_SPARE_NOVEL2} {_R2_BASE} {_R2_SPARE}"},
+    "r2_b2": {"config": "Full", "teacher": True, "extra": f"{_SPARE_DIAG} {_SPARE_NOVEL2} {_R2_BASE} {_R2_SPARE} --spare-birth --spare-birth-split-size 12 --spare-max-births 20"},
+    "t08_veto": {"config": "Full", "teacher": True, "extra": f"{_SPARE_DIAG} {_SPARE_NOVEL2} {_R2_BASE} {_R2_SPARE} --oracle-reroute veto"},
+    "t08_purify": {"config": "Full", "teacher": True, "extra": f"{_SPARE_DIAG} {_SPARE_NOVEL2} {_R2_BASE} {_R2_SPARE} --spare-birth --spare-max-births 20 --oracle-reroute purify"},
 }
 
 

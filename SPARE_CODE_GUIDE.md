@@ -229,3 +229,49 @@ bash scripts/run_spare_experiments.sh b1 0   # + sinh lớp
 
 **Còn lại:**
 - `--resume` không khôi phục mẫu pseudo đã promote; code v1 vốn cũng vậy.
+
+## 9. Đợt 2 (04/12 chiều): sửa theo kết quả đợt chạy đầu
+
+Bối cảnh: xem `claude/ProtoTail_SPARE_ket_qua_thu_nghiem_dau.md` trong project. Tóm tắt:
+- v1 không thêm được mẫu pseudo nào;
+- head không bao giờ đoán dim novel;
+- ngưỡng tính từ mẫu labeled quá chặt vì mẫu labeled đã bị học thuộc;
+- lớp sinh ra không thuần;
+- oracle T0.8 làm lộ nhãn thật.
+
+Mọi thứ mới đều nằm sau cờ. Khi tắt các cờ mới, huấn luyện trùng khớp nhánh `spare` (đã kiểm tra bằng smoke test).
+
+| Mã | Cờ | Sửa gì | Log để kiểm tra |
+|---|---|---|---|
+| F5 | `--novel-assign free` | Cửa novel không cần head đã đoán dim novel. Cụm qua cổng size/stab/sil được gán dim cũ nếu trùng thành viên (Jaccard ≥ 0.3), nếu không thì gán dim novel còn trống mà head ít dùng nhất. | `[NOVEL-PSEUDO] ... assign=free ... kept clusters N`; từng dòng `cluster ...: keep:new-dim` / `keep` / `drop:...` |
+| F6 | `--mode1-tiebreak rotate` | Mode 1: nhiều lớp cùng acc = 1.0 thì chọn ngẫu nhiên trong các lớp chưa chọn lần nào (code cũ luôn ra lớp 0). | `[MODE 1-ROTATE]` |
+| C1 | `--calib-holdout-per-class 1` (`--calib-holdout-min-n 3`) | Giữ ngoài 1 mẫu labeled mỗi lớp có ≥ 3 mẫu, khỏi MỌI loss (CUB-LT IR10: khoảng 60 mẫu). | `[HOLDOUT] calibration split: ...` |
+| C2 | `--spare-calib holdout` | τ của mode 4 tính theo kiểu split-conformal trên tập giữ ngoài, thay cho LOO trên mẫu đã train. | `[SPARE-CALIB-HOLDOUT]`: so τ_holdout với τ_loo, kèm FPR của tập giữ ngoài tại τ_loo (chính là mức "học thuộc"). Dòng này in mỗi vòng, kể cả khi vẫn dùng loo. |
+| B2 | `--spare-birth-split-size 12` | Nhóm sinh lớp lớn hơn 12 mẫu được tách bằng k-means trên CLS, k = ceil(n/12); mỗi nhóm con ≥ n_min thành 1 lớp. | `[SPARE-BIRTH-SPLIT]`, `split=[...]`, `born dim=... purity=...` |
+| O1 | `--oracle-reroute veto` | Detector hoàn hảo cho mode 4: phủ quyết đúng mọi mẫu novel thật, KHÔNG đưa nhãn thật vào train. Đo phần lời nếu detector đúng 100%. | `[ORACLE-VETO]` |
+| O2 | `--oracle-reroute purify` | Gom nhóm hoàn hảo: trên đúng tập mẫu SPARE đã giữ để sinh lớp, mỗi nhãn thật thành 1 lớp (qua các vòng vẫn dùng cùng dim; tắt luật gộp). Đo phần lời nếu gom nhóm đúng 100%. | `[SPARE-BIRTH-SPLIT] ... GT purify`, `born dim=... (reused)` |
+| O3 | `--oracle-reroute noisy` (sửa) | Mỗi mẫu bị nuốt chỉ được bốc thăm 1 lần, nên recall tích luỹ ≈ `--oracle-recall` (bản cũ tích luỹ lên khoảng 82%). | `[ORACLE-NOISY] ... caught so far=` |
+
+**Quan trọng khi so sánh:** C1 bớt khoảng 60 mẫu labeled. Vì vậy mọi run đợt 2 (kể cả `r2_v1fix`) đều bật `--calib-holdout-per-class 1` để tập labeled giống nhau. Chỉ so run đợt 2 với run đợt 2.
+
+### Run đợt 2 (preset có sẵn trong `kaggle_push.py --spare-preset`, và trong `scripts/run_spare_experiments.sh`)
+
+| Preset | Gồm | Trả lời câu hỏi |
+|---|---|---|
+| `r2_v1fix` | v1 Full + F1 + F5 + F6 + C1 | Khi hai cửa pseudo thật sự hoạt động, v1 có hơn khi không có pseudo không? So với T0.9 v1 (số mẫu thêm = 0) |
+| `r2_a3cal` | `r2_v1fix` + sumcount + ownership + mode 4 + C2 | Ngưỡng hiệu chỉnh đúng thì cửa known theo SPARE nhận được bao nhiêu, đúng bao nhiêu, có lời không |
+| `r2_b2` | `r2_a3cal` + sinh lớp có tách nhóm (B2) | Tách nhóm có nâng độ thuần từ 20–37% lên ≥ 0.7 không |
+| `t08_veto` | `r2_a3cal` + O1 | Trần của phần "phủ quyết": detector hoàn hảo lời bao nhiêu |
+| `t08_purify` | `r2_a3cal` + sinh lớp + O2 | Trần của phần "gom nhóm": độ thuần 100% lời bao nhiêu |
+
+Ví dụ trên Kaggle: `python kaggle_push.py --dataset-name cub --imb-ratio 10 --seed 0 --spare-preset r2_v1fix`.
+
+**Đọc kết quả theo thứ tự:**
+1. `r2_v1fix`:
+   - `[NOVEL-PSEUDO] kept clusters` > 0;
+   - `F3 majority-purity` của `novel_km`;
+   - `[SWALLOW-HEAD] novel dims used` > 0.
+2. `r2_a3cal`:
+   - `[SPARE-CALIB-HOLDOUT]`: τ_holdout lớn hơn τ_loo bao nhiêu lần;
+   - `[SPARE-VETO-GT] known false-veto` phải về gần α (5%), chứ không còn 58–100% như đợt đầu.
+3. `t08_veto` và `t08_purify` so với `r2_a3cal`: hai con số này cho biết nên đầu tư vào detector hay vào gom nhóm.

@@ -27,6 +27,8 @@ chấm với tâm lớp của chính nó đã BỎ mẫu đó ra (leave-one-out,
 thống kê là tổng/đếm).
 """
 
+import math
+
 import numpy as np
 
 # Head CE của repo trả cos (feature và trọng số đều chuẩn hoá) -> chia 0.1 như
@@ -215,6 +217,98 @@ def calibrate_tau(lab_r, lab_y, own, alpha=0.05, use='max', borrow=True):
         return float('inf'), vals, int(vals.numel())
     tau = float(torch.quantile(vals.float().cpu(), 1.0 - float(alpha)))
     return tau, vals, int(vals.numel())
+
+
+@torch.no_grad()
+def calibrate_tau_holdout(cal_r, cal_y, own, alpha=0.05, use='max', borrow=True):
+    """Split-conformal: chấm mẫu GIỮ NGOÀI (không nằm trong thống kê, không được
+    train) với tâm lớp của chúng; tau = điểm thứ ceil((n+1)(1-alpha)) theo thứ tự tăng.
+    Với mẫu known mới, P(T > tau) <= alpha (nếu mẫu giữ ngoài cùng phân phối).
+    Trả (tau, scores, n_valid)."""
+    sc = part_scores(cal_r, cal_y, own, loo=False, borrow=borrow)
+    key = 'T' if use == 'max' else 'T_mean'
+    vals = sc[key][sc['valid']].float().cpu()
+    n = int(vals.numel())
+    if n == 0:
+        return float('inf'), vals, 0
+    srt = torch.sort(vals).values
+    k = int(math.ceil((n + 1) * (1.0 - float(alpha))))
+    tau = float(srt[min(k, n) - 1])
+    return tau, vals, n
+
+
+class LabeledSubset(torch.utils.data.Dataset):
+    """Tập con của dataset labeled, vẫn có .targets / .uq_idxs / .transform để
+    phần còn lại của repo (sampler, set_args_mmf, count_labeled_per_class) chạy như cũ."""
+
+    def __init__(self, base, indices):
+        self.base = base
+        self.indices = [int(i) for i in indices]
+        self.targets = [int(base.targets[i]) for i in self.indices]
+        self.uq_idxs = np.array([int(base.uq_idxs[i]) for i in self.indices])
+
+    @property
+    def transform(self):
+        return self.base.transform
+
+    @transform.setter
+    def transform(self, t):
+        self.base.transform = t
+
+    def __len__(self):
+        return len(self.indices)
+
+    def __getitem__(self, i):
+        return self.base[self.indices[i]]
+
+
+def split_labeled_holdout(labelled, per_class=1, min_n=3, seed=0):
+    """Giữ ngoài `per_class` mẫu của mỗi lớp có >= min_n mẫu labeled.
+    Trả (train_subset, holdout_subset, info). holdout dùng bản sao riêng của
+    dataset gốc nên đổi transform của nó không ảnh hưởng tập train."""
+    import copy
+    targets = getattr(labelled, 'targets', None)
+    if targets is None or getattr(labelled, 'uq_idxs', None) is None:
+        raise AttributeError(f'{type(labelled).__name__} needs .targets and .uq_idxs for the holdout split')
+    rng = np.random.RandomState(int(seed))
+    by_c = {}
+    for i, t in enumerate(targets):
+        by_c.setdefault(int(t), []).append(i)
+    hold, keep = [], []
+    n_cls = 0
+    for c in sorted(by_c):
+        idx = by_c[c]
+        if len(idx) >= int(min_n):
+            pick = set(rng.choice(idx, size=min(int(per_class), len(idx) - 1), replace=False).tolist())
+            hold.extend(sorted(pick))
+            keep.extend(i for i in idx if i not in pick)
+            n_cls += 1
+        else:
+            keep.extend(idx)
+    keep.sort()
+    train_sub = LabeledSubset(labelled, keep)
+    hold_sub = LabeledSubset(copy.deepcopy(labelled), hold)
+    info = {'n_train': len(keep), 'n_holdout': len(hold), 'n_classes': n_cls,
+            'min_n': int(min_n), 'per_class': int(per_class)}
+    return train_sub, hold_sub, info
+
+
+def split_members_kmeans(X, idx, k, seed=0):
+    """Tách 1 nhóm thành k nhóm con bằng k-means trên vector X (n, d).
+    idx: list chỉ số tương ứng với hàng của X. Trả list các list chỉ số."""
+    n = len(idx)
+    k = int(max(1, min(k, n)))
+    if k <= 1:
+        return [list(idx)]
+    from sklearn.cluster import KMeans
+    lab = KMeans(n_clusters=k, n_init=5, random_state=int(seed)).fit(
+        F.normalize(torch.as_tensor(X).float(), dim=-1).numpy()).labels_
+    out = []
+    for j in range(k):
+        sub = [idx[i] for i in range(n) if lab[i] == j]
+        if sub:
+            out.append(sub)
+    return out
 
 
 # =============================================================================
@@ -421,6 +515,26 @@ def spare_known_door(student_ce, cl_backbone, part_module, part_bank,
 
     # ---- 3. tau ----
     tau0, null_vals, n_null = calibrate_tau(rL, yL, own, alpha=alpha, use=score_use)
+    tau_loo = tau0
+    calib_mode = getattr(args, 'spare_calib', 'loo')
+    cal_info = None
+    calib_loader = getattr(args, '_calib_loader', None)
+    if calib_loader is not None:
+        # tập giữ ngoài: luôn đo (để log khoảng cách null labeled vs mẫu mới), chỉ dùng
+        # làm ngưỡng khi --spare-calib holdout
+        outC = forward_eval_outputs(calib_loader, args, cl_backbone=cl_backbone, part_module=part_module)
+        tau_h, cal_vals, n_cal = calibrate_tau_holdout(outC['slots'].float(), outC['label'].long(), own,
+                                                      alpha=alpha, use=score_use)
+        fpr_loo = _pct(int((cal_vals > tau_loo).sum()), n_cal)
+        cal_info = {'n_holdout': n_cal, 'tau_holdout': tau_h, 'tau_loo': tau_loo,
+                    'holdout_fpr_at_tau_loo': fpr_loo,
+                    'holdout_median': float(cal_vals.median()) if n_cal else float('nan')}
+        log.info(f"[SPARE-CALIB-HOLDOUT] n={n_cal} | tau_holdout={tau_h:.3f} vs tau_loo={tau_loo:.3f} "
+                 f"(x{tau_h / max(tau_loo, 1e-9):.2f}) | holdout median={cal_info['holdout_median']:.3f} "
+                 f"vs labeled null median={float(null_vals.median()) if null_vals.numel() else float('nan'):.3f} "
+                 f"| holdout FPR at tau_loo={fpr_loo:.1f}% (alpha={100 * alpha:.0f}%) | using {calib_mode}")
+        if calib_mode == 'holdout':
+            tau0 = tau_h
     tau = tau0 * inflate
 
     # ---- 4. ứng viên ----
@@ -433,6 +547,14 @@ def spare_known_door(student_ce, cl_backbone, part_module, part_bank,
     Tc = sc[key]
     accept = Tc <= tau
     veto_m = ~accept
+    if getattr(args, 'oracle_reroute', 'off') == 'veto' and gtU is not None:
+        # T0.8': detector HOÀN HẢO (chỉ chẩn đoán): phủ quyết đúng mọi mẫu novel thật,
+        # nhận mọi mẫu known thật (nhãn vẫn là dự đoán của head). Không đưa nhãn thật novel vào.
+        g_c = gtU[cidx]
+        accept = (g_c >= 0) & (g_c < NL)
+        veto_m = ~accept
+        log.info(f"[ORACLE-VETO] epoch {epoch}: GT veto replaces T-test -> accept {int(accept.sum())} "
+                 f"true-known, veto {int(veto_m.sum())} true-novel")
 
     # ---- 6. chọn theo lớp (lớp ít mẫu trước) ----
     n_lab = own['n']
@@ -473,6 +595,7 @@ def spare_known_door(student_ce, cl_backbone, part_module, part_bank,
         'n_classes_selected': len(per_class_sel),
         'kappa_mean_known': float(own['kappa'][:NL].mean()),
         'Z_mean_by_group': {}, 'n_by_group_selected': {},
+        'calib': calib_mode, 'tau_loo': float(tau_loo), 'calib_holdout': cal_info,
     }
     for gname in ('k_many', 'k_med', 'k_few'):
         cs = [c for c in grp.get(gname, []) if c < NL]
@@ -514,7 +637,7 @@ def spare_known_door(student_ce, cl_backbone, part_module, part_bank,
             if mm.any():
                 rec[f'veto_recall_{gname}'] = _pct(int((veto_m & mm).sum()), int(mm.sum()))
 
-    log.info(f"[SPARE-ROUND {round_idx}] epoch {epoch}: tau={tau:.3f} (q{1 - alpha:.2f} null={tau0:.3f} x{inflate}) "
+    log.info(f"[SPARE-ROUND {round_idx}] epoch {epoch}: tau={tau:.3f} ({calib_mode}: {tau0:.3f} x{inflate}) "
              f"| null n={n_null} median={rec['null_p50']:.3f} | bar={bar:.4f}")
     log.info(f"[SPARE-ROUND {round_idx}] candidates={rec['n_cand']} accept={rec['n_accept']} "
              f"veto={rec['n_veto']} -> selected {rec['n_selected']} over {rec['n_classes_selected']} classes "
@@ -539,8 +662,11 @@ def spare_known_door(student_ce, cl_backbone, part_module, part_bank,
         gap = rec['known_false_veto_rate'] - 100 * alpha
         if gap > 10:
             log.warning(f"[SPARE-CALIB] false-veto on true-known D_U is {rec['known_false_veto_rate']:.1f}% "
-                        f">> alpha. Null from labeled is too tight (self-confirmation). "
-                        f"Consider --spare-tau-inflate > 1.")
+                        f">> alpha (calib={calib_mode}). "
+                        + ("Null from trained labeled is too tight (self-confirmation): use "
+                           "--calib-holdout-per-class 1 --spare-calib holdout."
+                           if calib_mode == 'loo' else
+                           "Holdout null still tighter than D_U known: check [SPARE-CALIB-HOLDOUT]."))
 
     # ---- 7. sinh lớp ----
     born = []
@@ -563,14 +689,79 @@ def spare_known_door(student_ce, cl_backbone, part_module, part_bank,
         taken |= set(getattr(args, '_spare_born_dims', {}) or {})
         keep = sorted([gp for gp in groups if gp['keep']], key=lambda gp: -gp['size'])
         max_births = int(getattr(args, 'spare_max_births', 10))
-        keep = keep[:max_births]
-        dims = pick_free_novel_dims(head_counts, taken, NL, C, len(keep))
+        # Mỗi "unit" = 1 lớp sẽ sinh. Nhóm lớn có thể bị tách (k-means trên CLS) và,
+        # với --oracle-reroute purify, bị tách theo nhãn thật (chỉ chẩn đoán).
+        split_size = int(getattr(args, 'spare_birth_split_size', 0) or 0)
+        purify = getattr(args, 'oracle_reroute', 'off') == 'purify' and gtU is not None
+        cU = outU.get('cls')
+        units, n_split_groups, n_small_drop = [], 0, 0
+        if purify:
+            # Gom nhóm HOÀN HẢO trên đúng tập mẫu mà SPARE đã giữ để sinh lớp: mỗi nhãn thật
+            # -> 1 lớp (gộp qua mọi nhóm, không chia nhỏ). Mẫu known bị phủ quyết nhầm vẫn
+            # thành lớp riêng (detector không được sửa), nên đây chỉ đo phần lời của GOM NHÓM.
+            pool = {}
+            for gi_, gp in enumerate(keep):
+                for j_ in gp['idx']:
+                    pool.setdefault(int(gtU[vidx[j_]]), []).append((j_, gi_))
+            for t_, lst in sorted(pool.items()):
+                if len(lst) < cfg['n_min']:
+                    n_small_drop += 1
+                    continue
+                gsrc = max(set(g_ for _, g_ in lst), key=lambda g_: sum(1 for _, h_ in lst if h_ == g_))
+                u_ = {k_: v_ for k_, v_ in keep[gsrc].items() if k_ not in ('idx', 'uqs')}
+                u_['idx'] = [j_ for j_, _ in lst]
+                u_['size'] = len(lst)
+                u_['from_group'] = gsrc
+                u_['gt_label'] = int(t_)
+                units.append(u_)
+        else:
+            for gi_, gp in enumerate(keep):
+                parts = [list(gp['idx'])]
+                if split_size > 0 and gp['size'] > split_size and cU is not None and cU.numel():
+                    k_sub = int(math.ceil(gp['size'] / float(split_size)))
+                    parts = split_members_kmeans(cU[vidx[gp['idx']]], list(gp['idx']), k_sub,
+                                                 seed=int(round_idx) * 101 + gi_)
+                    gp['split_sizes'] = [len(p_) for p_ in parts]
+                    n_split_groups += 1
+                for p_ in parts:
+                    if len(p_) >= cfg['n_min']:
+                        u_ = {k_: v_ for k_, v_ in gp.items() if k_ not in ('idx', 'uqs')}
+                        u_['idx'] = p_
+                        u_['size'] = len(p_)
+                        u_['from_group'] = gi_
+                        units.append(u_)
+                    else:
+                        n_small_drop += 1
+        units = sorted(units, key=lambda u_: -u_['size'])[:max_births]
+        if split_size > 0 or purify:
+            log.info(f"[SPARE-BIRTH-SPLIT] kept groups={len(keep)} -> "
+                     + (f"GT purify (1 class per true label over all kept groups)" if purify else
+                        f"split {n_split_groups} large groups (size>{split_size}) by k-means on CLS")
+                     + f" -> units={len(units)} (dropped {n_small_drop} sub-groups < n_min={cfg['n_min']}; "
+                     f"max births/round={max_births})")
+        # oracle purify: lớp thật đã có dim sinh ở vòng trước -> dùng lại dim đó (gom hoàn hảo cả qua các vòng)
+        purify_map = getattr(args, '_oracle_purify_dims', None)
+        if purify and purify_map is None:
+            purify_map = {}
+            args._oracle_purify_dims = purify_map
+        n_new = sum(1 for u_ in units if not (purify and u_.get('gt_label') in purify_map))
+        free_dims = iter(pick_free_novel_dims(head_counts, taken, NL, C, n_new))
+        dims = []
+        for u_ in units:
+            if purify and u_.get('gt_label') in purify_map:
+                dims.append(purify_map[u_['gt_label']])
+                u_['reused_dim'] = True
+            else:
+                dims.append(next(free_dims, None))
         born_dims = getattr(args, '_spare_born_dims', None)
         if born_dims is None:
             born_dims = {}
             args._spare_born_dims = born_dims
         n_purity_ok = 0
-        for gp, k in zip(keep, dims):
+        for gp, k in zip(units, dims):
+            if k is None:
+                gp['reason'] = 'no-free-dim'
+                continue
             members_v = gp['idx']                     # chỉ số trong veto
             gi = vidx[members_v]
             m_star = gp['slot']
@@ -584,6 +775,18 @@ def spare_known_door(student_ce, cl_backbone, part_module, part_bank,
                 born.append({'label': int(k), 'confidence': float('nan'), 'uq_idx': u,
                              'door': 'spare_birth'})
             newly_used |= set(uq_list)
+            if gp.get('reused_dim') and int(k) in born_dims:
+                # purify: thêm mẫu vào lớp đã sinh, không khởi tạo lại thống kê
+                born_dims[int(k)]['size'] = int(born_dims[int(k)].get('size', 0)) + len(uq_list)
+                gp['dim'] = int(k)
+                keep[gp['from_group']].setdefault('dims', []).append(int(k))
+                if gtU is not None:
+                    gp['gt_majority'], gp['gt_purity'], gp['gt_majority_is_novel'] = \
+                        int(gp['gt_label']), 1.0, int(gp['gt_label']) >= NL
+                    n_purity_ok += 1
+                continue
+            if purify:
+                purify_map[int(gp['gt_label'])] = int(k)
             born_dims[int(k)] = {'parent': parent, 'slot': m_star, 'epoch': int(epoch),
                                  'born_round': int(round_idx), 'low_z_streak': 0,
                                  'size': len(uq_list)}
@@ -595,6 +798,7 @@ def spare_known_door(student_ce, cl_backbone, part_module, part_bank,
                 r_child = rU[gi].to(part_bank.S.device)
                 part_bank.init_child(int(k), int(parent), int(m_star), r_child)
             gp['dim'] = int(k)
+            keep[gp['from_group']].setdefault('dims', []).append(int(k))
             if gtU is not None:
                 gg = gtU[gi]
                 vals, cnts = torch.unique(gg, return_counts=True)
@@ -607,24 +811,32 @@ def spare_known_door(student_ce, cl_backbone, part_module, part_bank,
         rec['birth'] = {
             'n_groups': len(groups),
             'n_keep': int(sum(1 for gp in groups if gp['keep'])),
-            'n_born': int(sum(1 for gp in groups if 'dim' in gp)),
+            'n_born': int(sum(1 for u_ in units if 'dim' in u_)),
             'n_born_samples': len(born),
             'reasons': _count([gp['reason'] for gp in groups]),
+            'split_size': split_size, 'purify': bool(purify),
             'groups': [{k_: (v_ if not isinstance(v_, set) else len(v_)) for k_, v_ in gp.items()
                         if k_ not in ('idx',)} for gp in groups],
+            'units': [{k_: v_ for k_, v_ in u_.items() if k_ not in ('idx',)} for u_ in units],
         }
         log.info(f"[SPARE-BIRTH] vetoed={len(vidx)} groups={len(groups)} keep={rec['birth']['n_keep']} "
                  f"born={rec['birth']['n_born']} ({len(born)} samples) | reasons {rec['birth']['reasons']}")
         for gp in groups:
-            extra = ''
-            if 'gt_purity' in gp:
-                extra = (f" | GT majority={gp['gt_majority']} "
-                         f"({'novel' if gp['gt_majority_is_novel'] else 'KNOWN'}) purity={gp['gt_purity']:.2f}")
             log.info(f"  group parent={gp['parent']:>3} slot={gp['slot']} n={gp['size']:3d} "
                      f"coh={gp['coherence']:.2f} d_lab={gp['d_lab']:.3f} d_grp={gp['d_grp']:.3f} "
                      f"z_center={gp['z_center']:.2f} "
                      f"persist={gp['persistent']} -> {gp['reason']}"
-                     + (f" dim={gp['dim']}" if 'dim' in gp else '') + extra)
+                     + (f" split={gp['split_sizes']}" if 'split_sizes' in gp else '')
+                     + (f" dims={gp['dims']}" if 'dims' in gp else ''))
+        for u_ in units:
+            if 'dim' not in u_:
+                continue
+            extra = ''
+            if 'gt_purity' in u_:
+                extra = (f" | GT majority={u_['gt_majority']} "
+                         f"({'novel' if u_['gt_majority_is_novel'] else 'KNOWN'}) purity={u_['gt_purity']:.2f}")
+            log.info(f"  born dim={u_['dim']}{' (reused)' if u_.get('reused_dim') else ''} parent={u_['parent']:>3} "
+                     f"slot={u_['slot']} n={u_['size']:3d}" + extra)
         if gtU is not None and rec['birth']['n_born']:
             log.info(f"[SPARE-BIRTH-GT] born groups with purity>=0.7: {n_purity_ok}/{rec['birth']['n_born']}")
     return selected + born, newly_used, rec
@@ -674,6 +886,8 @@ def merge_collapsed_born_dims(part_bank, args, round_idx, train_loader=None,
     """Luật gộp lớp sinh ra: nếu Z_{k, m*} < 0.5 qua 2 vòng liên tiếp thì gộp k về cha."""
     if not getattr(args, 'spare_birth', False) or part_bank is None:
         return []
+    if getattr(args, 'oracle_reroute', 'off') == 'purify':
+        return []   # thí nghiệm gom nhóm hoàn hảo: không gộp lớp đã sinh
     if getattr(part_bank, 'weight_mode', 'gate') != 'ownership':
         return []
     born_dims = getattr(args, '_spare_born_dims', None)

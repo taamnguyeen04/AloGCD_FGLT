@@ -119,7 +119,7 @@ def _log_eval_compact(args, tag, epoch, all_acc, old_acc, new_acc, acc_list,
 
 
 def train_dual(ce_backbone, ce_head, cl_backbone, cl_head, train_loader, test_loader, args,
-               unlabeled_train_eval_loader=None, labeled_eval_loader=None):
+               unlabeled_train_eval_loader=None, labeled_eval_loader=None, calib_eval_loader=None):
     def set_model(train=False, eval=False):
         assert (train ^ eval)
         if train:
@@ -154,6 +154,7 @@ def train_dual(ce_backbone, ce_head, cl_backbone, cl_head, train_loader, test_lo
         except NameError:
             labeled_eval_loader = None
     _prev_protos = None
+    args._calib_loader = calib_eval_loader   # tập giữ ngoài (split-conformal), None nếu tắt
 
     save_path = args.model_dir
     if not os.path.exists(save_path):
@@ -1088,6 +1089,16 @@ def train_dual(ce_backbone, ce_head, cl_backbone, cl_head, train_loader, test_lo
                     best_class = max(train_stats.keys(),
                                      key=lambda c: train_stats[c]['acc'])
                     best_acc = train_stats[best_class]['acc']
+                    if getattr(args, 'mode1_tiebreak', 'first') == 'rotate':
+                        # F6: nhiều lớp cùng acc cao nhất -> chọn ngẫu nhiên trong lớp CHƯA chọn lần nào
+                        _ties = sorted(c for c in train_stats if train_stats[c]['acc'] >= best_acc - 1e-9)
+                        _h = getattr(args, '_mode1_history', [])
+                        _fresh = [c for c in _ties if c not in _h]
+                        _pool = _fresh if _fresh else sorted(_ties, key=lambda c: (_h.count(c), c))[:1]
+                        _rng = np.random.RandomState(int(getattr(args, 'train_seed', 0)) + 7919 * pseudo_iteration)
+                        best_class = int(_pool[_rng.randint(len(_pool))])
+                        args.logger.info(f"[MODE 1-ROTATE] {len(_ties)} classes tied at train-acc {best_acc:.3f}; "
+                                         f"{len(_fresh)} never chosen -> pick class {best_class}")
 
                     args.logger.info(f"[MODE 1-CachA] Best train class: {best_class} (train-acc: {best_acc:.3f})")
                     # DEBUG: phát hiện "kẹt ở 1 lớp" (nhiều lớp acc=1.0 -> max() luôn trả lớp nhỏ nhất)
@@ -1194,7 +1205,8 @@ def train_dual(ce_backbone, ce_head, cl_backbone, cl_head, train_loader, test_lo
 
                 # ---- T0.8: oracle định tuyến lại (GT, CHỈ chẩn đoán) ----
                 _oracle_log = None
-                if getattr(args, 'oracle_reroute', 'off') != 'off' and unlabeled_train_eval_loader is not None:
+                if getattr(args, 'oracle_reroute', 'off') in ('perfect', 'noisy') \
+                        and unlabeled_train_eval_loader is not None:
                     with dbg.timer('oracle_reroute'):
                         _outU_or = diag.forward_eval_outputs(unlabeled_train_eval_loader, args,
                                                              ce_backbone=ce_backbone, ce_head=ce_head)
@@ -2254,35 +2266,77 @@ def collect_novel_pseudo_from_unlabeled(student_ce, cl_backbone, unlab_loader,
             args._novel_dim_members = dim_members
         selected = []
         gate_rows = []
+        assign_mode = getattr(args, 'novel_assign', 'head')
+        born_dims = set(int(k) for k in (getattr(args, '_spare_born_dims', None) or {}))
+        head_counts = np.bincount(U_pred, minlength=K)
+        round_taken = set()
         for c in leftover:
             members = np.where(lab0 == c)[0]
             size = len(members)
             stab = max((_jacc(mem0[c], mem1[b]) for b in range(K)), default=0.0)
             s_mean = sil_mean.get(c, -1.0)
-            mpred = U_pred[members] if size else np.array([], dtype=int)
-            novel_mask = mpred >= NL
-            if novel_mask.sum() == 0:
-                gate_rows.append((c, size, stab, s_mean, '-', 0.0, 'drop:no-novel-pred'))
-                continue
-            vals, counts = np.unique(mpred[novel_mask], return_counts=True)
-            top_dim = int(vals[counts.argmax()])
-            agree = float(counts.max() / size)
-            reason = 'keep'
-            if size < min_size:
-                reason = f'drop:size<{min_size}'
-            elif stab < j_th:
-                reason = f'drop:stab<{j_th}'
-            elif s_mean < sil_med:
-                reason = 'drop:sil<median'
-            elif agree < a_th:
-                reason = f'drop:agree<{a_th}'
+            if assign_mode == 'free':
+                # F5: không dựa vào head (head v1 không bao giờ đoán dim novel).
+                # Cổng size/stab/sil giữ nguyên; dim = dim cũ nếu trùng thành viên
+                # (Jaccard >= 0.3), ngược lại = dim novel còn trống, head ít dùng nhất.
+                top_dim, agree = '-', float('nan')
+                reason = 'keep'
+                if size < min_size:
+                    reason = f'drop:size<{min_size}'
+                elif stab < j_th:
+                    reason = f'drop:stab<{j_th}'
+                elif s_mean < sil_med:
+                    reason = 'drop:sil<median'
+                else:
+                    mem_set = set(U_uq[members].tolist())
+                    best_k, best_j = None, 0.0
+                    for k_, prev in dim_members.items():
+                        if int(k_) in round_taken or not prev:
+                            continue
+                        j_ = _jacc(mem_set, prev)
+                        if j_ > best_j:
+                            best_k, best_j = int(k_), j_
+                    if best_k is not None and best_j >= 0.3:
+                        top_dim, agree = best_k, best_j        # agree = Jaccard với dim cũ
+                        reason = 'keep'
+                    else:
+                        free = [k_ for k_ in range(NL, K) if k_ not in round_taken
+                                and k_ not in born_dims and not dim_members.get(k_)]
+                        if not free:
+                            reason = 'drop:no-free-dim'
+                        else:
+                            top_dim = int(min(free, key=lambda k_: (int(head_counts[k_]), k_)))
+                            reason = 'keep:new-dim'
+                if reason.startswith('keep'):
+                    round_taken.add(int(top_dim))
+                gate_rows.append((c, size, stab, s_mean, top_dim, agree, reason))
+                if not reason.startswith('keep'):
+                    continue
             else:
-                prev_set = dim_members.get(top_dim, set())
-                if prev_set and _jacc(set(U_uq[members].tolist()), prev_set) < 0.3:
-                    reason = 'drop:remap-flip'
-            gate_rows.append((c, size, stab, s_mean, top_dim, agree, reason))
-            if reason != 'keep':
-                continue
+                mpred = U_pred[members] if size else np.array([], dtype=int)
+                novel_mask = mpred >= NL
+                if novel_mask.sum() == 0:
+                    gate_rows.append((c, size, stab, s_mean, '-', 0.0, 'drop:no-novel-pred'))
+                    continue
+                vals, counts = np.unique(mpred[novel_mask], return_counts=True)
+                top_dim = int(vals[counts.argmax()])
+                agree = float(counts.max() / size)
+                reason = 'keep'
+                if size < min_size:
+                    reason = f'drop:size<{min_size}'
+                elif stab < j_th:
+                    reason = f'drop:stab<{j_th}'
+                elif s_mean < sil_med:
+                    reason = 'drop:sil<median'
+                elif agree < a_th:
+                    reason = f'drop:agree<{a_th}'
+                else:
+                    prev_set = dim_members.get(top_dim, set())
+                    if prev_set and _jacc(set(U_uq[members].tolist()), prev_set) < 0.3:
+                        reason = 'drop:remap-flip'
+                gate_rows.append((c, size, stab, s_mean, top_dim, agree, reason))
+                if reason != 'keep':
+                    continue
             # rank members by CE confidence, skip used, cap per dim
             order = members[np.argsort(-U_conf[members])]
             kept = 0
@@ -2298,10 +2352,15 @@ def collect_novel_pseudo_from_unlabeled(student_ce, cl_backbone, unlab_loader,
                 selected.append({'image': U_imgs[idx], 'label': top_dim,
                                  'confidence': float(U_conf[idx]), 'uq_idx': uq})
                 kept += 1
-            dim_members[top_dim] = new_member_uqs
+            if assign_mode == 'free':
+                # lưu TOÀN BỘ thành viên cụm vòng này để vòng sau nhận ra cùng cụm (Jaccard)
+                dim_members[top_dim] = set(U_uq[members].tolist())
+            else:
+                dim_members[top_dim] = new_member_uqs
 
-        args.logger.info(f"[NOVEL-PSEUDO] K={K} leftover={len(leftover)} "
-                         f"sil_med={sil_med:.3f} dbi={dbi:.3f} -> selected {len(selected)}")
+        _n_keep = sum(1 for r in gate_rows if str(r[-1]).startswith('keep'))
+        args.logger.info(f"[NOVEL-PSEUDO] K={K} leftover={len(leftover)} assign={assign_mode} "
+                         f"sil_med={sil_med:.3f} dbi={dbi:.3f} -> kept clusters {_n_keep}, selected {len(selected)}")
         for (c, size, stab, s_mean, td, agree, reason) in gate_rows:
             args.logger.info(f"  cluster {c:>3}: n={size:5d} stab={stab:.2f} "
                              f"sil={s_mean:+.2f} dim={td} agree={agree:.2f} {reason}")
@@ -2995,7 +3054,14 @@ def check_spare_args(args, parser):
         parser.error('--ownership can --proto-update sumcount (Z tinh tu S, N)')
     if args.oracle_reroute != 'off' and not args.enable_pseudo_labeling:
         parser.error('--oracle-reroute can --enable-pseudo-labeling')
-    if args.pseudo_mode == 4 or args.oracle_reroute != 'off' or args.spare_birth:
+    if args.oracle_reroute in ('veto', 'purify') and args.pseudo_mode != 4:
+        parser.error('--oracle-reroute veto/purify can --pseudo-mode 4')
+    if args.oracle_reroute == 'purify' and not args.spare_birth:
+        parser.error('--oracle-reroute purify can --spare-birth')
+    if args.spare_calib == 'holdout' and args.calib_holdout_per_class <= 0:
+        parser.error('--spare-calib holdout can --calib-holdout-per-class >= 1')
+    if args.pseudo_mode == 4 or args.oracle_reroute != 'off' or args.spare_birth \
+            or args.novel_assign == 'free':
         # mẫu từ các cửa mới không mang tensor ảnh -> bắt buộc đọc lại ảnh gốc
         args.pseudo_reload_aug = True
 
@@ -3170,11 +3236,34 @@ def get_parser():
                              "(tiết kiệm ổ đĩa khi đã có slim ckpt + feature dump).")
 
     # ---------------- T0.8: ORACLE (dùng nhãn thật, chỉ chẩn đoán) ----------------
-    parser.add_argument("--oracle-reroute", type=str, default="off", choices=["off", "perfect", "noisy"])
+    parser.add_argument("--oracle-reroute", type=str, default="off",
+                        choices=["off", "perfect", "noisy", "veto", "purify"],
+                        help="perfect/noisy: đưa nhãn thật của mẫu bị nuốt vào train (đo GIÁ TRỊ NHÃN, không "
+                             "phải định tuyến). veto: cửa known mode 4 phủ quyết theo nhãn thật (detector hoàn hảo). "
+                             "purify: tách nhóm sinh lớp theo nhãn thật (gom nhóm hoàn hảo, cần --spare-birth).")
     parser.add_argument("--oracle-recall", type=float, default=0.3)
     parser.add_argument("--oracle-false-frac", type=float, default=0.3)
     parser.add_argument("--oracle-cap", type=int, default=20, help="tối đa mẫu / lớp novel / vòng")
     parser.add_argument("--oracle-seed", type=int, default=0)
+
+    # ---------------- SỬA NỀN ĐỢT 2 (F5, F6, hiệu chỉnh split-conformal) ----------------
+    parser.add_argument("--novel-assign", type=str, default="head", choices=["head", "free"],
+                        help="F5. head = v1: cụm novel chỉ được giữ khi head đã đoán dim novel (head v1 không "
+                             "bao giờ đoán -> cửa novel chết). free: cụm qua cổng size/stab/sil được gán dim novel "
+                             "còn trống (hoặc dim cũ nếu trùng thành viên), không cần head.")
+    parser.add_argument("--mode1-tiebreak", type=str, default="first", choices=["first", "rotate"],
+                        help="F6. first = v1 (nhiều lớp acc=1.0 -> luôn lớp 0). rotate: chọn ngẫu nhiên trong các "
+                             "lớp đồng hạng chưa chọn lần nào.")
+    parser.add_argument("--calib-holdout-per-class", type=int, default=0,
+                        help="Giữ ngoài k mẫu labeled mỗi lớp (lớp có >= --calib-holdout-min-n mẫu) khỏi MỌI loss, "
+                             "dùng làm tập hiệu chỉnh. 0 = tắt. Bật ở cả run so sánh để tập labeled giống nhau.")
+    parser.add_argument("--calib-holdout-min-n", type=int, default=3)
+    parser.add_argument("--spare-calib", type=str, default="loo", choices=["loo", "holdout"],
+                        help="Ngưỡng tau của mode 4: loo = từ mẫu labeled đã train (bị học thuộc -> quá chặt); "
+                             "holdout = split-conformal trên tập giữ ngoài (cần --calib-holdout-per-class > 0).")
+    parser.add_argument("--spare-birth-split-size", type=int, default=0,
+                        help="Nhóm sinh lớp lớn hơn số này được tách bằng k-means trên CLS (k = ceil(n/size)). "
+                             "0 = không tách. Gợi ý CUB-LT: 12.")
 
     # ---------------- SPARE tầng A ----------------
     parser.add_argument("--proto-update", type=str, default="ema", choices=["ema", "sumcount"],
@@ -3318,6 +3407,20 @@ if __name__ == "__main__":
     random.seed(seed)
 
     # --------------------
+    # TẬP HIỆU CHỈNH (split-conformal): giữ ngoài vài mẫu labeled khỏi mọi loss
+    # --------------------
+    calib_dataset = None
+    if int(getattr(args, 'calib_holdout_per_class', 0) or 0) > 0:
+        from model.spare import split_labeled_holdout
+        _lab_train, calib_dataset, _ho_info = split_labeled_holdout(
+            train_dataset.labelled_dataset, int(args.calib_holdout_per_class),
+            int(getattr(args, 'calib_holdout_min_n', 3)), seed=12345 + int(seed))
+        train_dataset.labelled_dataset = _lab_train
+        args.logger.info(f"[HOLDOUT] calibration split: kept {_ho_info['n_train']} labeled for training, "
+                         f"held out {_ho_info['n_holdout']} samples from {_ho_info['n_classes']} classes "
+                         f"(classes with >= {_ho_info['min_n']} labeled, {_ho_info['per_class']}/class)")
+
+    # --------------------
     # SAMPLER
     # Sampler which balances labelled and unlabelled examples in each batch
     # --------------------
@@ -3358,6 +3461,12 @@ if __name__ == "__main__":
                                       batch_size=256, shuffle=False, pin_memory=False)
     train_unlabelled_test_trans_loader = DataLoader(train_unlabelled_test_trans, num_workers=args.num_workers,
                                       batch_size=256, shuffle=False, pin_memory=False)
+    calib_test_trans_loader = None
+    if calib_dataset is not None:
+        calib_test_trans = deepcopy(calib_dataset)
+        calib_test_trans.transform = test_transform
+        calib_test_trans_loader = DataLoader(calib_test_trans, num_workers=args.num_workers,
+                                             batch_size=256, shuffle=False, pin_memory=False)
 
     # ----------------------
     # PROJECTION HEAD
@@ -3384,7 +3493,8 @@ if __name__ == "__main__":
     try:
         train_dual(ce_backbone, ce_head, cl_backbone, cl_head, train_loader, test_loader_labelled, args,
                    unlabeled_train_eval_loader=train_unlabelled_test_trans_loader,
-                   labeled_eval_loader=train_labelled_test_trans_loader)
+                   labeled_eval_loader=train_labelled_test_trans_loader,
+                   calib_eval_loader=calib_test_trans_loader)
     except Exception:
         # Ghi traceback đầy đủ vào log.txt + CRASH.txt để debug sau (run trên server/Kaggle).
         import traceback
