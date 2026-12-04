@@ -67,7 +67,7 @@ _KAGGLE_SCAN_ROOTS: tuple[Path, ...] = (
     Path("/kaggle/input"),
     Path("/kaggle/working"),
 )
-_SCAN_MAX_DEPTH = 3
+_SCAN_MAX_DEPTH = 6
 _SCAN_DIR_LIMIT = 4000
 
 _OFFLINE_FIX_INSTRUCTIONS = """No usable network route to the checkpoint host (DNS unreachable or certificates rejected) and no offline DINO backbone assets were found.
@@ -186,8 +186,14 @@ def ensure_offline_checkpoint(
     for var in _WEIGHTS_ENV_VARS:
         env_val = os.environ.get(var)
         if env_val and Path(env_val).is_file():
-            source = Path(env_val)
-            break
+            cand = Path(env_val)
+            if _compatible_weights_file(cand.name, name):
+                source = cand
+                break
+            print(
+                f"[DINO Backbone Loader] Ignoring incompatible {var}={cand} for backbone {name!r}.",
+                flush=True,
+            )
 
     if source is None and repo_dir is not None:
         for candidate in (
@@ -369,6 +375,17 @@ def load_backbone(
             return torch.hub.load(repository, entrypoint, **kwargs)
         except Exception as error:
             last_error = error
+            if "register_tokens" in str(error) and pretrained and checkpoint is not None and checkpoint.is_file():
+                print(
+                    f"[DINO Backbone Loader] Cached checkpoint {checkpoint} has unexpected 'register_tokens' "
+                    f"for {name!r}; purging and re-fetching true weights...",
+                    flush=True,
+                )
+                try:
+                    checkpoint.unlink()
+                except OSError:
+                    pass
+                checkpoint = fetch_weights_from_url(name, pretrained=pretrained)
             delay = attempt * 3
             print(
                 f"[DINO Backbone Loader] Hub load attempt {attempt}/5 failed: {error}. "

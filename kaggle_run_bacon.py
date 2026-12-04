@@ -317,15 +317,34 @@ def maybe_extract_archives(dataset, files) -> Path | None:
     return EXTRACT_DIR if extracted_any else None
 
 
-def find_dino_offline(dirs, files):
+def find_dino_offline(dirs, files, backbone_name="dinov2_vitb14"):
+    bname = (backbone_name or "dinov2_vitb14").replace("-", "_")
+    want_reg = bname.endswith("_reg")
+    expected_ckpt = {
+        "dinov2_vitb14": "dinov2_vitb14_pretrain.pth",
+        "dinov2_vitb14_reg": "dinov2_vitb14_reg4_pretrain.pth",
+        "dino_vitb16": "dino_vitb16_pretrain.pth",
+    }.get(bname, f"{bname}_pretrain.pth")
     repo = None
     weights = None
     for f in files:
         if f.name == "hubconf.py" and repo is None:
             repo = f.parent
     for f in files:
-        if f.name.startswith("dinov2_vitb14") and f.name.endswith(".pth") and weights is None:
+        if f.name == expected_ckpt:
             weights = f
+            break
+    if weights is None:
+        prefix = bname[:-4] if want_reg else bname
+        for f in files:
+            if not f.name.endswith(".pth"):
+                continue
+            is_reg_file = "_reg" in f.stem
+            if is_reg_file != want_reg:
+                continue
+            if f.name.startswith(prefix):
+                weights = f
+                break
     if repo is not None and "dinov2" not in repo.name.lower():
         better = [d for d in dirs if (d / "hubconf.py").is_file() and "dinov2" in d.name.lower()]
         if better:
@@ -541,8 +560,8 @@ def main():
             if r is not None:
                 env[_ENV_VAR_BY_DATASET[ds]] = str(r)
 
-        # offline DINOv2 (torch.hub repo + vitb14 weights)
-        dino_repo, dino_weights = find_dino_offline(dirs, files)
+        # offline DINOv2 (torch.hub repo + matching weights)
+        dino_repo, dino_weights = find_dino_offline(dirs, files, backbone_name=args.backbone)
         if dino_repo is not None:
             env["BACON_DINO_REPO"] = str(dino_repo)
             print(f"[dino-offline] BACON_DINO_REPO={dino_repo}")
