@@ -89,6 +89,7 @@ def _build_code_bundle_b64(repo_root: Path, target_dataset: str = "", target_imb
     required = [
         repo_root / "kaggle_run_bacon.py",
         repo_root / "config.py",
+        repo_root / "logits_adj_utils.py",
         repo_root / "model",
         repo_root / "data",
         repo_root / "util",
@@ -119,6 +120,7 @@ def _build_code_bundle_b64(repo_root: Path, target_dataset: str = "", target_imb
 
         add_file(repo_root / "kaggle_run_bacon.py", "kaggle_run_bacon.py")
         add_file(repo_root / "config.py", "config.py")
+        add_file(repo_root / "logits_adj_utils.py", "logits_adj_utils.py")
         walk_dir(repo_root / "model")
         walk_dir(repo_root / "data")
         walk_dir(repo_root / "util")
