@@ -15,6 +15,7 @@ switch accounts in your app/CLI and push one run at a time:
 from __future__ import annotations
 
 import argparse
+import ast
 import base64
 from datetime import datetime, timezone
 import hashlib
@@ -25,15 +26,26 @@ from pathlib import Path
 import re
 import subprocess
 import sys
+import tempfile
 import zipfile
 
 KIT = Path(__file__).resolve().parent
 KIT_LF_FILES = (
+    "speedup.patch",
     "diagnostics.patch",
     "prepare.py",
     "manifest.json",
     "prototype-tail.original.py",
     "full-tail.original.py",
+)
+SPEEDUP_PATCH_FILE = "speedup.patch"
+SPEEDUP_PATCH_SHA256 = "4b39c1a664c16b0d7971b8cbcd2ac183664a878aa0366a7bf419b950ec33eec7"
+SPEEDUP_LF_TARGETS = (
+    "src/prototail_gcd/baselines/bacon/adapter.py",
+    "src/prototail_gcd/baselines/bacon/model.py",
+    "src/prototail_gcd/models/dino_backbone.py",
+    "src/prototail_gcd/training/engine.py",
+    "src/prototail_gcd/training/momentum_teacher.py",
 )
 
 
@@ -96,6 +108,8 @@ CONFIG_ALIASES = {
     "prototype_tailaware": "prototype_tailaware",
     "prototype-tail": "prototype_tailaware",
     "prototype+tail": "prototype_tailaware",
+    "prototype_tailaware_no_teacher": "prototype_tailaware",
+    "prototype-tail-no-teacher": "prototype_tailaware",
     "task18": "prototype_tailaware",
     "full": "full",
     "full-tail": "full",
@@ -196,6 +210,142 @@ def _inject_no_teacher(runner_text: str) -> str:
     return updated
 
 
+def _inject_emeans(runner_text: str) -> str:
+    """Replace sklearn KMeans inside the bundled trainer with PyTorch GPU/CPU e-means."""
+    emeans_path = KIT / "emeans.py"
+    if not emeans_path.is_file():
+        raise RuntimeError(f"Missing e-means implementation: {emeans_path}")
+    emeans_bytes = emeans_path.read_bytes().replace(b"\r\n", b"\n")
+    compile(emeans_bytes, "src/prototail_gcd/utils/emeans.py", "exec")
+
+    match = BUNDLE_RE.search(runner_text)
+    if match is None:
+        raise RuntimeError("Expected BUNDLE_B64 in runner script")
+    raw_zip = base64.b64decode(match.group(2))
+    packed = io.BytesIO()
+    patched_backend = False
+    patched_selector = False
+    with zipfile.ZipFile(io.BytesIO(raw_zip), "r") as zin, zipfile.ZipFile(packed, "w") as zout:
+        for info in zin.infolist():
+            data = zin.read(info.filename)
+            if info.filename == "src/prototail_gcd/utils/kmeans_backend.py":
+                text = data.decode("utf-8")
+                if "from sklearn.cluster import KMeans" not in text:
+                    raise RuntimeError("Expected sklearn KMeans import in kmeans_backend.py")
+                text = text.replace(
+                    "from sklearn.cluster import KMeans",
+                    "from prototail_gcd.utils.emeans import EMeans as KMeans",
+                    1,
+                )
+                text = text.replace(
+                    'f"[KMEANS_PROFILE] backend={backend}{gpu_info} n={x.shape[0]} "',
+                    'f"[EMEANS_PROFILE] backend=emeans({backend}){gpu_info} n={x.shape[0]} "',
+                    1,
+                )
+                compile(text, info.filename, "exec")
+                data = text.encode("utf-8")
+                patched_backend = True
+            elif info.filename == "src/prototail_gcd/pseudo/paper_selector.py":
+                text = data.decode("utf-8")
+                if "from sklearn.cluster import KMeans" not in text:
+                    raise RuntimeError("Expected sklearn KMeans import in paper_selector.py")
+                text = text.replace(
+                    "from sklearn.cluster import KMeans",
+                    "from prototail_gcd.utils.emeans import EMeans as KMeans",
+                    1,
+                )
+                compile(text, info.filename, "exec")
+                data = text.encode("utf-8")
+                patched_selector = True
+            zout.writestr(info, data, compress_type=zipfile.ZIP_DEFLATED)
+        zout.writestr(
+            zipfile.ZipInfo("src/prototail_gcd/utils/emeans.py"),
+            emeans_bytes,
+            compress_type=zipfile.ZIP_DEFLATED,
+        )
+    if not (patched_backend and patched_selector):
+        raise RuntimeError("Failed to patch kmeans_backend.py or paper_selector.py for e-means")
+    encoded = base64.b64encode(packed.getvalue()).decode("ascii")
+    updated = runner_text[:match.start(2)] + encoded + runner_text[match.end(2):]
+    compile(updated, "run_script.py", "exec")
+    return updated
+
+
+def _extract_bundle_b64(runner_text: str) -> str:
+    tree = ast.parse(runner_text)
+    for node in tree.body:
+        if (
+            isinstance(node, ast.Assign)
+            and len(node.targets) == 1
+            and isinstance(node.targets[0], ast.Name)
+            and node.targets[0].id == "BUNDLE_B64"
+        ):
+            value = ast.literal_eval(node.value)
+            if isinstance(value, str):
+                return value
+    raise RuntimeError("Expected BUNDLE_B64 assignment in runner script")
+
+
+def _inject_speedup(runner_text: str) -> tuple[str, str]:
+    """Embed math-equivalent speedup.patch right after bundle extraction."""
+    patch_path = KIT / SPEEDUP_PATCH_FILE
+    diff = patch_path.read_bytes().replace(b"\r\n", b"\n").decode("utf-8")
+    patch_sha = hashlib.sha256(diff.encode("utf-8")).hexdigest()
+    if patch_sha != SPEEDUP_PATCH_SHA256:
+        raise SystemExit(
+            f"Speedup patch SHA256 mismatch: got {patch_sha}, expected {SPEEDUP_PATCH_SHA256}"
+        )
+    anchor = "# 2. Execute training"
+    if runner_text.count(anchor) != 1:
+        raise RuntimeError("Expected exactly one '# 2. Execute training' anchor in runner")
+    inject = (
+        "from pathlib import Path\n"
+        "for _rel in " + repr(SPEEDUP_LF_TARGETS) + ":\n"
+        "    _p = Path(target_dir) / _rel\n"
+        "    _p.write_bytes(_p.read_bytes().replace(b'\\r\\n', b'\\n'))\n"
+        "speedup_patch = Path(target_dir) / '.speedup.patch'\n"
+        "speedup_patch.write_bytes(" + repr(diff) + ".encode('utf-8'))\n"
+        "subprocess.run(['git', '-c', 'core.autocrlf=false', 'apply', '-C2', '--check', str(speedup_patch)], cwd=target_dir, check=True)\n"
+        "subprocess.run(['git', '-c', 'core.autocrlf=false', 'apply', '-C2', str(speedup_patch)], cwd=target_dir, check=True)\n"
+    )
+    updated = runner_text.replace(anchor, inject + "\n" + anchor, 1)
+    compile(updated, "run_script.py", "exec")
+    return updated, patch_sha
+
+
+def _verify_speedup_runner(runner_text: str) -> None:
+    """Verify speedup.patch applies cleanly under strict core.autocrlf=false and compiles."""
+    raw_zip = base64.b64decode(_extract_bundle_b64(runner_text))
+    patch_bytes = (KIT / SPEEDUP_PATCH_FILE).read_bytes().replace(b"\r\n", b"\n")
+    with tempfile.TemporaryDirectory() as tmp:
+        work = Path(tmp)
+        with zipfile.ZipFile(io.BytesIO(raw_zip), "r") as zf:
+            zf.extractall(work)
+        for rel in SPEEDUP_LF_TARGETS:
+            p = work / rel
+            p.write_bytes(p.read_bytes().replace(b"\r\n", b"\n"))
+        sp = work / ".speedup.patch"
+        sp.write_bytes(patch_bytes)
+        subprocess.run(
+            ["git", "-c", "core.autocrlf=false", "apply", "-C2", "--check", str(sp)],
+            cwd=work,
+            check=True,
+        )
+        subprocess.run(
+            ["git", "-c", "core.autocrlf=false", "apply", "-C2", str(sp)],
+            cwd=work,
+            check=True,
+        )
+        subprocess.run(
+            [sys.executable, "-m", "compileall", "-q", "src/prototail_gcd"],
+            cwd=work,
+            check=True,
+        )
+        assert "forward_frozen_tokens" in (work / "src/prototail_gcd/baselines/bacon/model.py").read_text(encoding="utf-8")
+        assert "include_projection=False" in (work / "src/prototail_gcd/baselines/bacon/adapter.py").read_text(encoding="utf-8")
+        assert "shared_frozen_tokens" in (work / "src/prototail_gcd/training/engine.py").read_text(encoding="utf-8")
+
+
 def _build_unpatched_historical_kernel(
     *,
     owner: str,
@@ -266,7 +416,18 @@ def main() -> None:
     parser.add_argument("--tag", default=None, help="Unique run tag (default: UTC YYYYMMDD-HHMMSS)")
     parser.add_argument("--out", type=Path, default=None, help="Output build directory")
     parser.add_argument("--online", action="store_true", help="Pull wrapper from Kaggle before falling back to local snapshot")
-    parser.add_argument("--no-teacher", action="store_true", help="Disable GlobalEMATeacher (for Full_no_Teacher)")
+    parser.add_argument("--no-teacher", action="store_true", help="Disable GlobalEMATeacher (passes --no-use-momentum-teacher)")
+    parser.add_argument(
+        "--clustering",
+        choices=["sklearn", "emeans"],
+        default="sklearn",
+        help="Clustering backend: sklearn (original CPU KMeans, default) or emeans (PyTorch GPU e-means)",
+    )
+    parser.add_argument(
+        "--no-speedup",
+        action="store_true",
+        help="Disable math-equivalent speedup.patch (enabled by default)",
+    )
     parser.add_argument("--private", action="store_true", help="Keep Kaggle notebook private instead of public")
     parser.add_argument("--dry-run", action="store_true", help="Build and verify files without pushing")
     args = parser.parse_args()
@@ -279,21 +440,29 @@ def main() -> None:
         )
     if args.no_teacher and spec_key == "full":
         spec_key = "full_no_teacher"
-    disable_teacher = args.no_teacher or spec_key == "full_no_teacher"
+    disable_teacher = args.no_teacher or spec_key == "full_no_teacher" or "no_teacher" in alias_key or "no-teacher" in alias_key
+    use_emeans = args.clustering == "emeans"
+    use_speedup = not args.no_speedup
 
     mode, run_name, extra_flags, use_diagnostics_patch = CONFIG_SPECS[spec_key]
+    if use_emeans:
+        run_name = run_name + "_emeans"
     owner = detect_kaggle_username(args.kaggle_user)
     tag = args.tag or datetime.now(timezone.utc).strftime("%Y%m%d-%H%M%S")
-    out_dir = args.out or (KIT / "runs" / tag / mode)
+    out_dir = args.out or (KIT / "runs" / tag / (f"{mode}-emeans" if use_emeans else mode))
     if out_dir.exists():
         raise SystemExit(f"Output directory already exists: {out_dir}")
 
-    slug = f"pt-diag-{mode}-{tag}"
+    prefix = "pt-em" if use_emeans else "pt-diag"
+    slug = f"{prefix}-{mode}-{tag}"
     if not re.fullmatch(r"[a-z0-9]+(?:-[a-z0-9]+)*", slug) or len(slug) > 50:
         raise SystemExit("Invalid tag: use lowercase letters/digits and single dashes, up to 50 characters in total slug.")
 
     print(f"[Active Kaggle Account] {owner}")
     print(f"[Run Config]            {mode} (--config {args.config})")
+    print(f"[Clustering]            {args.clustering}")
+    print(f"[Teacher]               {'DISABLED (--no-use-momentum-teacher)' if disable_teacher else 'config default'}")
+    print(f"[Speedup Patch]         {'ENABLED (shared frozen ViT trunk + skip eval contrastive_head)' if use_speedup else 'DISABLED'}")
 
     if use_diagnostics_patch:
         prepare_mode = "full-tail" if mode in ("full-tail", "full-no-teacher") else "prototype-tail"
@@ -312,13 +481,19 @@ def main() -> None:
             cmd.append("--offline")
         subprocess.run(cmd, cwd=KIT, check=True)
         kernel_dir = out_dir / "kernel"
-        if mode != prepare_mode or disable_teacher:
+        if mode != prepare_mode or disable_teacher or use_emeans or use_speedup:
             runner_path = kernel_dir / "run_script.py"
             updated_runner = _rewrite_runner_flags(
                 runner_path.read_text(encoding="utf-8"), run_name, extra_flags
             )
             if disable_teacher:
                 updated_runner = _inject_no_teacher(updated_runner)
+            if use_emeans:
+                updated_runner = _inject_emeans(updated_runner)
+            if use_speedup:
+                updated_runner, sp_sha = _inject_speedup(updated_runner)
+                _verify_speedup_runner(updated_runner)
+                print("Speedup Patch SHA256:", sp_sha)
             runner_path.write_bytes(updated_runner.encode("utf-8"))
             print("Patched Runner SHA256:", hashlib.sha256(updated_runner.encode("utf-8")).hexdigest())
         meta_path = kernel_dir / "kernel-metadata.json"
@@ -336,6 +511,19 @@ def main() -> None:
             extra_flags=extra_flags,
             is_private=bool(args.private),
         )
+        if disable_teacher or use_emeans or use_speedup:
+            runner_path = kernel_dir / "run_script.py"
+            updated_runner = runner_path.read_text(encoding="utf-8")
+            if disable_teacher:
+                updated_runner = _inject_no_teacher(updated_runner)
+            if use_emeans:
+                updated_runner = _inject_emeans(updated_runner)
+            if use_speedup:
+                updated_runner, sp_sha = _inject_speedup(updated_runner)
+                _verify_speedup_runner(updated_runner)
+                print("Speedup Patch SHA256:", sp_sha)
+            runner_path.write_bytes(updated_runner.encode("utf-8"))
+            print("Patched Runner SHA256:", hashlib.sha256(updated_runner.encode("utf-8")).hexdigest())
 
     print(f"[Visibility]            {'private' if args.private else 'public'} (is_private={bool(args.private)})")
 
