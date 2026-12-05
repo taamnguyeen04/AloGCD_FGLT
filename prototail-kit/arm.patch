@@ -1,0 +1,59 @@
+diff --git a/src/prototail_gcd/pseudo/paper_selector.py b/src/prototail_gcd/pseudo/paper_selector.py
+index 5a9826b..4b40701 100644
+--- a/src/prototail_gcd/pseudo/paper_selector.py
++++ b/src/prototail_gcd/pseudo/paper_selector.py
+@@ -51,6 +51,7 @@ class PaperDualSelector:
+         novel_epochs: tuple[int, ...] = (50, 60, 70, 80, 90, 100),
+         seed: int = 0,
+         class_temperature: float = 0.1,
++        allow_small_novel_clusters: bool = False,
+     ) -> None:
+         if not (0 < n_known < n_classes):
+             raise ValueError("Selector requires both known and novel classes")
+@@ -66,6 +67,7 @@ class PaperDualSelector:
+         self.novel_epochs = frozenset(novel_epochs)
+         self.seed = seed
+         self.class_temperature = class_temperature
++        self.allow_small_novel_clusters = allow_small_novel_clusters
+         self.previous_accepted_dbi: float | None = None
+         self.executed_known: set[int] = set()
+         self.executed_novel: set[int] = set()
+@@ -238,7 +240,8 @@ class PaperDualSelector:
+             return {"accepted": 0, "reason": "undefined_dbi"}
+         dbi = float(davies_bouldin_score(features[unlabeled], labels_a_u))
+         audit("d2_clusters", ids, unlabeled, labels_a, probs, known_clusters, stability, sil_means, dbi, self.previous_accepted_dbi)
+-        if self.previous_accepted_dbi is not None and dbi > 1.05 * self.previous_accepted_dbi:
++        if (not self.allow_small_novel_clusters and self.previous_accepted_dbi is not None
++                and dbi > 1.05 * self.previous_accepted_dbi):
+             return {"accepted": 0, "reason": "dbi_deteriorated", "dbi": dbi}
+         accepted_total, accepted_clusters = 0, 0
+         predictions = probs.argmax(axis=1)
+@@ -264,6 +267,8 @@ class PaperDualSelector:
+         # threshold of 10 structurally rejected 48-61 of 98 novel
+         # clusters every round. Scale with half the mean instead.
+         size_threshold = max(5.0, 0.5 * max(float(size_a.mean()), 1e-6))
++        if self.allow_small_novel_clusters:
++            size_threshold = 5.0
+         for cluster in range(k):
+             if cluster in known_clusters:
+                 continue
+diff --git a/src/prototail_gcd/train.py b/src/prototail_gcd/train.py
+index 00edd73..4f1a2d3 100644
+--- a/src/prototail_gcd/train.py
++++ b/src/prototail_gcd/train.py
+@@ -602,6 +602,7 @@ def main(allowed_baseline: str | None = None) -> None:
+     else:
+         detected_config = "Custom"
+ 
++    patch_arm = baseline_name == "bacon" and detected_config == "Full"
+     # Teacher init must precede the banner below ([7] line reads `teacher`).
+     known_class_count_teacher = len(dataset.known_class_ids)
+     # GlobalEMATeacher (m0=0.996) destroys the SimGCD backbone: SimGCD shares
+@@ -665,6 +666,7 @@ def main(allowed_baseline: str | None = None) -> None:
+         n_classes=dataset.num_classes,
+         seed=seed,
+         known_epochs=tuple(e for e in range(30, 200, 10) if e <= selector_end_epoch),
++        allow_small_novel_clusters=patch_arm,
+     )
+     if not method_enabled:
+         # Empty store + disabled selector: adapters see no promotion_store
