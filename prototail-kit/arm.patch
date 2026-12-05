@@ -1,0 +1,208 @@
+diff --git a/src/prototail_gcd/methods/bank_partition.py b/src/prototail_gcd/methods/bank_partition.py
+new file mode 100644
+index 0000000..00de00f
+--- /dev/null
++++ b/src/prototail_gcd/methods/bank_partition.py
+@@ -0,0 +1,35 @@
++import numpy as np
++from scipy.optimize import linear_sum_assignment
++from sklearn.cluster import KMeans
++from threadpoolctl import threadpool_limits
++
++def bank_partition(features, known_targets, global_top1, n_known, n_classes, seed):
++    """Partition a fixed distribution view; -1 denotes an unlabeled example."""
++    x = np.ascontiguousarray(features, dtype=np.float32)
++    x /= np.maximum(np.linalg.norm(x, axis=1, keepdims=True), 1e-12)
++    # Independent initializations provide a within-snapshot stability check.
++    with threadpool_limits(limits=2):
++        a, b = [KMeans(n_clusters=n_classes, n_init=1, random_state=s).fit(x)
++                for s in (seed, seed + 1)]
++    ca, cb = a.labels_, b.labels_
++    overlap = np.zeros((n_classes, n_classes), dtype=np.int64)
++    np.add.at(overlap, (ca, cb), 1)
++    union = overlap.sum(1)[:, None] + overlap.sum(0) - overlap
++    jaccard = overlap / np.maximum(union, 1)
++    twin = jaccard.argmax(1)
++    reliable = (cb == twin[ca]) & (jaccard[ca, twin[ca]] >= .6)
++
++    labeled = known_targets >= 0
++    anchors = np.zeros((n_classes, n_known), dtype=np.int64)
++    np.add.at(anchors, (ca[labeled], known_targets[labeled]), 1)
++    clusters, classes = linear_sum_assignment(-anchors)
++    mapping = np.full(n_classes, -1)
++    mapping[clusters] = classes
++    reliable &= ~np.isin(ca, clusters[anchors[clusters, classes] == 0])
++    rest = np.flatnonzero(mapping < 0)
++    votes = np.zeros((n_classes, n_classes), dtype=np.int64)
++    np.add.at(votes, (ca[~labeled], global_top1[~labeled]), 1)
++    left, right = linear_sum_assignment(-votes[rest, n_known:])
++    mapping[rest[left]] = right + n_known
++    distance = np.linalg.norm(x - a.cluster_centers_[ca], axis=1)
++    return mapping[ca], reliable, distance
+diff --git a/src/prototail_gcd/methods/bank_runtime.py b/src/prototail_gcd/methods/bank_runtime.py
+new file mode 100644
+index 0000000..d950ab7
+--- /dev/null
++++ b/src/prototail_gcd/methods/bank_runtime.py
+@@ -0,0 +1,49 @@
++from pathlib import Path
++import numpy as np
++import torch
++import torch.nn.functional as F
++from .bank_partition import bank_partition
++
++
++@torch.no_grad()
++def prepare_bank(model, adapter, method, loader, device, n_known, n_classes, seed, output_dir, name):
++    ids, targets, preds, features, slots = [], [], [], [], []
++    training = model.training
++    model.eval()
++    try:
++        for batch in loader:
++            y = batch.known_targets.cpu().numpy()
++            labeled = batch.labeled_mask.cpu().numpy().astype(bool)
++            if (y[~labeled] != -1).any() or (y[labeled] < 0).any() or (y[labeled] >= n_known).any():
++                raise ValueError("Unexpected labels in the train distribution loader")
++            out = adapter.forward_eval(model, batch.images.to(device))
++            values = method.augment_output(out).auxiliary['prototail']
++            features.append(values['global_features'].float().cpu().numpy())
++            preds.append(values['global_logits'].argmax(-1).cpu().numpy())
++            slots.append(values['parts'].float().cpu().numpy())
++            targets.append(y)
++            ids.append(batch.sample_ids.cpu().numpy())
++    finally:
++        model.train(training)
++    ids, y = np.concatenate(ids), np.concatenate(targets)
++    if len(np.unique(ids)) != len(ids) or ids.min() < 0:
++        raise ValueError("Invalid train sample IDs")
++    dest, accept, distance = bank_partition(np.concatenate(features), y, np.concatenate(preds),
++                                            n_known, n_classes, seed)
++    accept &= y < 0
++    slots = np.concatenate(slots)
++    bank = method._components().prototypes
++    for row in range(n_known, n_classes):
++        selected = np.flatnonzero(accept & (dest == row))
++        if not len(selected):
++            continue
++        near = selected[np.argsort(distance[selected], kind='stable')[:(len(selected) + 1) // 2]]
++        centroid = torch.as_tensor(slots[near].mean(0), device=bank.prototypes.device)
++        bank.prototypes[row].copy_(F.normalize(centroid, dim=-1))
++    table = np.full(ids.max()+1, -2, dtype=np.int64)
++    table[ids] = np.where(accept, dest, -1)
++    method.bank_routes = torch.as_tensor(table, device=device)
++    np.savez_compressed(Path(output_dir) / (name + '.bank-routes.npz'), sample_id=ids,
++                        destination=dest, accepted=accept, distance=distance)
++    print(f"[bank replay] eligible {accept.sum()}/{(y < 0).sum()}, "
++          f"novel rows seeded {len(np.unique(dest[accept & (dest >= n_known)]))}/{n_classes-n_known}", flush=True)
+diff --git a/src/prototail_gcd/methods/prototail.py b/src/prototail_gcd/methods/prototail.py
+index f52d272..c258de2 100644
+--- a/src/prototail_gcd/methods/prototail.py
++++ b/src/prototail_gcd/methods/prototail.py
+@@ -580,17 +580,25 @@ class ProtoTailPlugin:
+             raise ValueError("Invalid known class count for ProtoTail")
+         if epoch > int(self.config.get("novel_prototype_end_epoch", 60)):
+             return
+-        pseudo_label_logits = logits
+-        if not is_simgcd:
+-            pseudo_label_logits = (
+-                logits
+-                + float(self.config.get("part_weight", 0.5))
+-                * bank(parts)[0]
+-            )
+-        probabilities = (
+-            pseudo_label_logits / float(self.config.get("temperature", 0.1))
+-        ).softmax(dim=-1)
+-        confidence, pseudo_labels = probabilities.max(dim=-1)
++        routes = getattr(self, "bank_routes", None)
++        if routes is not None:
++            chosen = routes[batch.sample_ids.to(logits.device).long()]
++            if torch.any(chosen == -2):
++                raise RuntimeError("Sample ID absent from the bank snapshot")
++            pseudo_labels = chosen.clamp_min(0)
++            confidence = (chosen >= 0).to(logits.dtype)
++        else:
++            pseudo_label_logits = logits
++            if not is_simgcd:
++                pseudo_label_logits = (
++                    logits
++                    + float(self.config.get("part_weight", 0.5))
++                    * bank(parts)[0]
++                )
++            probabilities = (
++                pseudo_label_logits / float(self.config.get("temperature", 0.1))
++            ).softmax(dim=-1)
++            confidence, pseudo_labels = probabilities.max(dim=-1)
+         if torch.any(unlabeled):
+             audit("bank_route", batch, unlabeled, logits, confidence, pseudo_labels, float(self.config.get("pseudo_confidence", 0.7)))
+             bank.update_novel(
+diff --git a/src/prototail_gcd/pseudo/paper_selector.py b/src/prototail_gcd/pseudo/paper_selector.py
+index 5a9826b..4b40701 100644
+--- a/src/prototail_gcd/pseudo/paper_selector.py
++++ b/src/prototail_gcd/pseudo/paper_selector.py
+@@ -51,6 +51,7 @@ class PaperDualSelector:
+         novel_epochs: tuple[int, ...] = (50, 60, 70, 80, 90, 100),
+         seed: int = 0,
+         class_temperature: float = 0.1,
++        allow_small_novel_clusters: bool = False,
+     ) -> None:
+         if not (0 < n_known < n_classes):
+             raise ValueError("Selector requires both known and novel classes")
+@@ -66,6 +67,7 @@ class PaperDualSelector:
+         self.novel_epochs = frozenset(novel_epochs)
+         self.seed = seed
+         self.class_temperature = class_temperature
++        self.allow_small_novel_clusters = allow_small_novel_clusters
+         self.previous_accepted_dbi: float | None = None
+         self.executed_known: set[int] = set()
+         self.executed_novel: set[int] = set()
+@@ -238,7 +240,8 @@ class PaperDualSelector:
+             return {"accepted": 0, "reason": "undefined_dbi"}
+         dbi = float(davies_bouldin_score(features[unlabeled], labels_a_u))
+         audit("d2_clusters", ids, unlabeled, labels_a, probs, known_clusters, stability, sil_means, dbi, self.previous_accepted_dbi)
+-        if self.previous_accepted_dbi is not None and dbi > 1.05 * self.previous_accepted_dbi:
++        if (not self.allow_small_novel_clusters and self.previous_accepted_dbi is not None
++                and dbi > 1.05 * self.previous_accepted_dbi):
+             return {"accepted": 0, "reason": "dbi_deteriorated", "dbi": dbi}
+         accepted_total, accepted_clusters = 0, 0
+         predictions = probs.argmax(axis=1)
+@@ -264,6 +267,8 @@ class PaperDualSelector:
+         # threshold of 10 structurally rejected 48-61 of 98 novel
+         # clusters every round. Scale with half the mean instead.
+         size_threshold = max(5.0, 0.5 * max(float(size_a.mean()), 1e-6))
++        if self.allow_small_novel_clusters:
++            size_threshold = 5.0
+         for cluster in range(k):
+             if cluster in known_clusters:
+                 continue
+diff --git a/src/prototail_gcd/train.py b/src/prototail_gcd/train.py
+index 00edd73..6ea12c9 100644
+--- a/src/prototail_gcd/train.py
++++ b/src/prototail_gcd/train.py
+@@ -602,6 +602,7 @@ def main(allowed_baseline: str | None = None) -> None:
+     else:
+         detected_config = "Custom"
+ 
++    patch_arm = baseline_name == "bacon" and detected_config == "Full"
+     # Teacher init must precede the banner below ([7] line reads `teacher`).
+     known_class_count_teacher = len(dataset.known_class_ids)
+     # GlobalEMATeacher (m0=0.996) destroys the SimGCD backbone: SimGCD shares
+@@ -665,6 +666,7 @@ def main(allowed_baseline: str | None = None) -> None:
+         n_classes=dataset.num_classes,
+         seed=seed,
+         known_epochs=tuple(e for e in range(30, 200, 10) if e <= selector_end_epoch),
++        allow_small_novel_clusters=patch_arm,
+     )
+     if not method_enabled:
+         # Empty store + disabled selector: adapters see no promotion_store
+@@ -725,6 +727,11 @@ def main(allowed_baseline: str | None = None) -> None:
+                     sel_event = selector.run(epoch, model, baseline, dist_loader, device, promotion_store)
+                     audit("selector", sel_event, promotion_store)
+                     print(f"[D1/D2 SELECTOR] Epoch {epoch + 1}: Promoted total={len(promotion_store)} | Details: {sel_event}", flush=True)
++            if patch_arm and epoch == int(method_settings.get("prototype_warmup_epochs", 30)):
++                from prototail_gcd.methods.bank_runtime import prepare_bank
++                with torch.random.fork_rng(devices=[torch.cuda.current_device()] if device.type == "cuda" else []):
++                    prepare_bank(model, baseline, method, dataset.evaluation_loaders["distribution"], device,
++                                 known_class_count, dataset.num_classes, seed, output_directory, experiment_name)
+             train_metrics = engine.train_epoch(dataset.train_loader, epoch)
+             audit("train_end", model, engine.context, method, train_metrics)
+             record: dict[str, Any] = {
