@@ -2,8 +2,11 @@
 
 Branch arm specification (from Temp (1).docx):
 - Bank clustering replay at end of warmup (epoch 31); D1/D2/inline/EMA teacher (m0=0.996) ON; paper_selector.py unchanged.
+- Speedups (math-equivalent): share 11 frozen ViT blocks across CE/CL/Teacher, skip EMA on frozen blocks, skip 65536-dim contrastive_head in eval/selector/bank.
+- Clustering: original sklearn KMeans (--kmeans-backend sklearn_cpu, no e-means).
 - Base bundle SHA256: 3a039869306600f51e8a3a54169e1d2d60980f951bec2210b512f211515b017a
 - Arm patch file:     prototail-kit/arm.patch (SHA256: 28e3511d86178b5e8e97eba0b83ded46de1bac0ce618740de9040d966fe09866)
+- Speedup patch file: prototail-kit/speedup.patch (SHA256: 4b39c1a664c16b0d7971b8cbcd2ac183664a878aa0366a7bf419b950ec33eec7)
 - Run name:           bacon_imagenet100_Full_imb20_bank
 - Default Kaggle slug: <account>/pt-imb20-on-bank-v1-<UTC_TIMESTAMP> (or --tag v1)
 
@@ -32,6 +35,7 @@ import zipfile
 KIT = Path(__file__).resolve().parent
 KIT_LF_FILES = (
     "arm.patch",
+    "speedup.patch",
     "diagnostics.patch",
     "prepare.py",
     "manifest.json",
@@ -40,6 +44,14 @@ KIT_LF_FILES = (
 )
 
 EXPECTED_DIAG_BUNDLE_SHA256 = "3a039869306600f51e8a3a54169e1d2d60980f951bec2210b512f211515b017a"
+SPEEDUP_PATCH_FILE = "speedup.patch"
+SPEEDUP_PATCH_SHA256 = '4b39c1a664c16b0d7971b8cbcd2ac183664a878aa0366a7bf419b950ec33eec7'
+SPEEDUP_CRLF_TARGETS = (
+    "src/prototail_gcd/baselines/bacon/model.py",
+    "src/prototail_gcd/models/dino_backbone.py",
+    "src/prototail_gcd/training/momentum_teacher.py",
+)
+
 ARM_SPEC = {
     "id": 'run02',
     "title": 'RUN 02: Full + Tail + EMA teacher / bank moi / D2 goc',
@@ -134,14 +146,22 @@ def _extract_bundle_b64(runner_text: str) -> str:
     raise RuntimeError("Expected BUNDLE_B64 assignment in runner script")
 
 
-def _inject_arm_patch(runner_text: str) -> tuple[str, str]:
-    """Embed arm.patch application right after bundle extraction and update --run-name."""
+def _inject_patches(runner_text: str) -> tuple[str, str, str]:
+    """Embed arm.patch + speedup.patch right after bundle extraction and update --run-name."""
     patch_path = KIT / ARM_SPEC["patch_file"]
-    diff = patch_path.read_bytes().replace(b"\r\n", b"\n").decode("utf-8")
-    patch_sha = hashlib.sha256(diff.encode("utf-8")).hexdigest()
-    if patch_sha != ARM_SPEC["patch_sha256"]:
+    arm_diff = patch_path.read_bytes().replace(b"\r\n", b"\n").decode("utf-8")
+    arm_sha = hashlib.sha256(arm_diff.encode("utf-8")).hexdigest()
+    if arm_sha != ARM_SPEC["patch_sha256"]:
         raise SystemExit(
-            f"Arm patch SHA256 mismatch: got {patch_sha}, expected {ARM_SPEC['patch_sha256']}"
+            f"Arm patch SHA256 mismatch: got {arm_sha}, expected {ARM_SPEC['patch_sha256']}"
+        )
+
+    speedup_path = KIT / SPEEDUP_PATCH_FILE
+    speedup_diff = speedup_path.read_bytes().replace(b"\r\n", b"\n").decode("utf-8")
+    speedup_sha = hashlib.sha256(speedup_diff.encode("utf-8")).hexdigest()
+    if speedup_sha != SPEEDUP_PATCH_SHA256:
+        raise SystemExit(
+            f"Speedup patch SHA256 mismatch: got {speedup_sha}, expected {SPEEDUP_PATCH_SHA256}"
         )
 
     encoded = _extract_bundle_b64(runner_text)
@@ -160,17 +180,24 @@ def _inject_arm_patch(runner_text: str) -> tuple[str, str]:
     inject = (
         "from pathlib import Path\n"
         "arm_patch = Path(target_dir) / '.this_arm.patch'\n"
-        "arm_patch.write_bytes(" + repr(diff) + ".encode('utf-8'))\n"
-        "subprocess.run(['git', 'apply', '--check', str(arm_patch)], cwd=target_dir, check=True)\n"
-        "subprocess.run(['git', 'apply', str(arm_patch)], cwd=target_dir, check=True)\n"
+        "arm_patch.write_bytes(" + repr(arm_diff) + ".encode('utf-8'))\n"
+        "subprocess.run(['git', '-c', 'core.autocrlf=false', 'apply', '--check', str(arm_patch)], cwd=target_dir, check=True)\n"
+        "subprocess.run(['git', '-c', 'core.autocrlf=false', 'apply', str(arm_patch)], cwd=target_dir, check=True)\n"
+        "for _rel in " + repr(SPEEDUP_CRLF_TARGETS) + ":\n"
+        "    _p = Path(target_dir) / _rel\n"
+        "    _p.write_bytes(_p.read_bytes().replace(b'\\r\\n', b'\\n'))\n"
+        "speedup_patch = Path(target_dir) / '.speedup.patch'\n"
+        "speedup_patch.write_bytes(" + repr(speedup_diff) + ".encode('utf-8'))\n"
+        "subprocess.run(['git', '-c', 'core.autocrlf=false', 'apply', '--check', str(speedup_patch)], cwd=target_dir, check=True)\n"
+        "subprocess.run(['git', '-c', 'core.autocrlf=false', 'apply', str(speedup_patch)], cwd=target_dir, check=True)\n"
     )
     updated = runner_text.replace(anchor, inject + "\n" + anchor, 1).replace(old_quoted, new_quoted, 1)
     compile(updated, "run_script.py", "exec")
-    return updated, patch_sha
+    return updated, arm_sha, speedup_sha
 
 
 def _verify_arm_runner(runner_text: str) -> None:
-    """Verify bundle hash, git apply --check/apply, compileall, and arm invariants in a temp dir."""
+    """Verify bundle hash, strict core.autocrlf=false git apply for both patches, compileall, and invariants."""
     encoded = _extract_bundle_b64(runner_text)
     raw_zip = base64.b64decode(encoded)
     if hashlib.sha256(raw_zip).hexdigest() != EXPECTED_DIAG_BUNDLE_SHA256:
@@ -180,15 +207,23 @@ def _verify_arm_runner(runner_text: str) -> None:
     if "--no-use-momentum-teacher" in runner_text:
         raise SystemExit("Unexpected --no-use-momentum-teacher flag in arm runner.")
 
-    patch_bytes = (KIT / ARM_SPEC["patch_file"]).read_bytes().replace(b"\r\n", b"\n")
+    arm_bytes = (KIT / ARM_SPEC["patch_file"]).read_bytes().replace(b"\r\n", b"\n")
+    speedup_bytes = (KIT / SPEEDUP_PATCH_FILE).read_bytes().replace(b"\r\n", b"\n")
     with tempfile.TemporaryDirectory() as tmp:
         work = Path(tmp)
         with zipfile.ZipFile(io.BytesIO(raw_zip), "r") as zf:
             zf.extractall(work)
         arm_patch = work / ".this_arm.patch"
-        arm_patch.write_bytes(patch_bytes)
-        subprocess.run(["git", "apply", "--check", str(arm_patch)], cwd=work, check=True)
-        subprocess.run(["git", "apply", str(arm_patch)], cwd=work, check=True)
+        arm_patch.write_bytes(arm_bytes)
+        subprocess.run(["git", "-c", "core.autocrlf=false", "apply", "--check", str(arm_patch)], cwd=work, check=True)
+        subprocess.run(["git", "-c", "core.autocrlf=false", "apply", str(arm_patch)], cwd=work, check=True)
+        for rel in SPEEDUP_CRLF_TARGETS:
+            p = work / rel
+            p.write_bytes(p.read_bytes().replace(b"\r\n", b"\n"))
+        speedup_patch = work / ".speedup.patch"
+        speedup_patch.write_bytes(speedup_bytes)
+        subprocess.run(["git", "-c", "core.autocrlf=false", "apply", "--check", str(speedup_patch)], cwd=work, check=True)
+        subprocess.run(["git", "-c", "core.autocrlf=false", "apply", str(speedup_patch)], cwd=work, check=True)
         subprocess.run(
             [sys.executable, "-m", "compileall", "-q", "src/prototail_gcd"],
             cwd=work,
@@ -205,6 +240,10 @@ def _verify_arm_runner(runner_text: str) -> None:
         for rel in ARM_SPEC["expected_absent_files"]:
             if (work / rel).exists():
                 raise SystemExit(f"Unexpected file present after patch: {rel}")
+        # Confirm speedup hooks landed cleanly
+        assert "forward_frozen_tokens" in (work / "src/prototail_gcd/baselines/bacon/model.py").read_text(encoding="utf-8")
+        assert "include_projection=False" in (work / "src/prototail_gcd/baselines/bacon/adapter.py").read_text(encoding="utf-8")
+        assert "shared_frozen_tokens" in (work / "src/prototail_gcd/training/engine.py").read_text(encoding="utf-8")
 
 
 def main() -> None:
@@ -254,6 +293,8 @@ def main() -> None:
     print(f"[Active Kaggle Account] {owner}")
     print(f"[Arm Spec]              {ARM_SPEC['title']} ({ARM_SPEC['source_doc']})")
     print(f"[Run Name]              {ARM_SPEC['new_run_name']}")
+    print("[Clustering]            sklearn_cpu (original KMeans, no e-means)")
+    print("[Speedup Patch]         shared frozen ViT trunk (CE/CL/Teacher) + skip eval contrastive_head")
 
     prepare_mode = ARM_SPEC["prepare_mode"]
     cmd = [
@@ -273,7 +314,7 @@ def main() -> None:
 
     kernel_dir = out_dir / "kernel"
     runner_path = kernel_dir / "run_script.py"
-    updated_runner, patch_sha = _inject_arm_patch(runner_path.read_text(encoding="utf-8"))
+    updated_runner, arm_sha, speedup_sha = _inject_patches(runner_path.read_text(encoding="utf-8"))
     runner_path.write_bytes(updated_runner.encode("utf-8"))
     _verify_arm_runner(updated_runner)
 
@@ -286,9 +327,10 @@ def main() -> None:
     meta_path.write_text(json.dumps(meta, indent=2) + "\n", encoding="utf-8")
 
     print("Base Bundle SHA256:    ", EXPECTED_DIAG_BUNDLE_SHA256)
-    print("Arm Patch SHA256:      ", patch_sha)
+    print("Arm Patch SHA256:      ", arm_sha)
+    print("Speedup Patch SHA256:  ", speedup_sha)
     print("Patched Runner SHA256: ", hashlib.sha256(updated_runner.encode("utf-8")).hexdigest())
-    print("Pre-push Verification:  PASSED (git apply --check, git apply, compileall, invariants)")
+    print("Pre-push Verification:  PASSED (strict Linux git apply, compileall, invariants)")
     print("Final Destination:     ", meta["id"])
     print("Push Directory:        ", kernel_dir)
     print(f"[Visibility]            {'private' if args.private else 'public'} (is_private={bool(args.private)})")
