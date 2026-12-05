@@ -1,0 +1,47 @@
+[Kaggle Bootstrap] Unpacking BaCon code into /kaggle/working...
+[Kaggle Bootstrap] Code unpacked. Top-level files:
+ - config.py
+ - data
+ - data_uq_idxs
+ - kaggle_run_bacon.py
+ - logits_adj_utils.py
+ - model
+ - util
+
+[Kaggle Runner] Launching:
+/usr/bin/python3 kaggle_run_bacon.py --dataset-name cub --config Full --epochs 200 --batch-size 128 --num-workers 4 --backbone dinov2_vitb14 --vis-freq 0 --save-freq 20 --time-budget-hours 8.5 --early-stop-patience 0 --run-name bacon_cub_Full_imb10_t08_purify_s0 --imb-ratio 10 --seed 0 --fp16 --use-momentum-teacher --teacher-m0 0.996 --extra-args --diag-swallow --dump-feat-epochs 50,100,last --save-slim-ckpt --no-full-ckpt --test-freq 10 --kmeans-n-init 10 --final-eval-on last --max-novel-iterations 6 --novel-max-samples 200 --novel-jaccard-th 0.6 --novel-min-size 6 --novel-assign free --pseudo-reload-aug --calib-holdout-per-class 1 --proto-update sumcount --ownership --pseudo-mode 4 --spare-calib holdout --spare-birth --spare-max-births 20 --oracle-reroute purify
+
+[pip-guard] installing loguru ...
+WARNING: Retrying (Retry(total=4, connect=None, read=None, redirect=None, status=None)) after connection broken by 'NameResolutionError("HTTPSConnection(host='pypi.org', port=443): Failed to resolve 'pypi.org' ([Errno -3] Temporary failure in name resolution)")': /simple/loguru/
+WARNING: Retrying (Retry(total=3, connect=None, read=None, redirect=None, status=None)) after connection broken by 'NameResolutionError("HTTPSConnection(host='pypi.org', port=443): Failed to resolve 'pypi.org' ([Errno -3] Temporary failure in name resolution)")': /simple/loguru/
+WARNING: Retrying (Retry(total=2, connect=None, read=None, redirect=None, status=None)) after connection broken by 'NameResolutionError("HTTPSConnection(host='pypi.org', port=443): Failed to resolve 'pypi.org' ([Errno -3] Temporary failure in name resolution)")': /simple/loguru/
+WARNING: Retrying (Retry(total=1, connect=None, read=None, redirect=None, status=None)) after connection broken by 'NameResolutionError("HTTPSConnection(host='pypi.org', port=443): Failed to resolve 'pypi.org' ([Errno -3] Temporary failure in name resolution)")': /simple/loguru/
+WARNING: Retrying (Retry(total=0, connect=None, read=None, redirect=None, status=None)) after connection broken by 'NameResolutionError("HTTPSConnection(host='pypi.org', port=443): Failed to resolve 'pypi.org' ([Errno -3] Temporary failure in name resolution)")': /simple/loguru/
+ERROR: Could not find a version that satisfies the requirement loguru (from versions: none)
+ERROR: No matching distribution found for loguru
+[data-locate] cub200: CUB_ROOT=/kaggle/input/gcd-data/cub/CUB_200_2011
+[dino-offline] no offline bundle found -> torch.hub download (internet ON required)
+
+[Kaggle Runner] env roots:
+  CUB_ROOT=/kaggle/input/gcd-data/cub/CUB_200_2011
+  AIRCRAFT_ROOT=/kaggle/input/gcd-data/aircraft
+  CIFAR100_ROOT=/kaggle/input/gcd-data/cifar100/cifar-100-python
+
+[Kaggle Runner] exp_root: outputs/experiments/bacon_cub_Full_imb10_t08_purify_s0
+[Kaggle Runner] Launching (modal_train parity):
+  /usr/bin/python3 -m model.bacon --dataset-name cub200 --labeled-classes 100 --imb-ratio 10 --epochs 200 --stop-epoch 200 --batch-size 128 --num-workers 4 --exp-name cub200 --warmup-teacher-temp-epochs 50 --est-freq 10 --ce-warmup 1 --alpha 0 --beta 0.5 --use-exact-exp-root --exp-root outputs/experiments/bacon_cub_Full_imb10_t08_purify_s0 --enable-pseudo-labeling --pseudo-mode 1 --confidence-threshold 0.9 --pseudo-top-ratio 0.8 --max-samples-per-class 500 --pseudo-update-freq 10 --max-pseudo-iterations 20 --pseudo-warmup-epoch 30 --pseudo-conf-bar 0.5 --pseudo-bar-k 2.0 --pseudo-min-hi 10 --enable-novel-pseudo --novel-warmup-epoch 50 --novel-update-freq 10 --max-novel-iterations 2 --novel-max-samples 100 --novel-jaccard-th 0.6 --novel-agree-th 0.7 --novel-min-size 10 --vis-freq 0 --backbone dinov2_vitb14 --seed 0 --early-stop-patience 0 --time-budget-hours 8.5 --save-freq 20 --use-momentum-teacher --teacher-m0 0.996 --use-parts --num-slots 3 --part-lambda 0.5 --fp16 --diag-swallow --dump-feat-epochs 50,100,last --save-slim-ckpt --no-full-ckpt --test-freq 10 --kmeans-n-init 10 --final-eval-on last --max-novel-iterations 6 --novel-max-samples 200 --novel-jaccard-th 0.6 --novel-min-size 6 --novel-assign free --pseudo-reload-aug --calib-holdout-per-class 1 --proto-update sumcount --ownership --pseudo-mode 4 --spare-calib holdout --spare-birth --spare-max-births 20 --oracle-reroute purify
+
+Traceback (most recent call last):
+  File "<frozen runpy>", line 203, in _run_module_as_main
+  File "<frozen runpy>", line 88, in _run_code
+  File "/kaggle/working/model/bacon.py", line 14, in <module>
+    from util.general_utils import AverageMeter, init_experiment
+  File "/kaggle/working/util/general_utils.py", line 6, in <module>
+    from loguru import logger
+ModuleNotFoundError: No module named 'loguru'
+/usr/local/lib/python3.13/dist-packages/mistune.py:435: SyntaxWarning: invalid escape sequence '\|'
+  cells[i][c] = re.sub('\\\\\|', '|', cell)
+/usr/local/lib/python3.13/dist-packages/nbconvert/filters/filter_links.py:36: SyntaxWarning: invalid escape sequence '\_'
+  text = re.sub(r'_', '\_', text) # Escape underscores in display text
+[NbConvertApp] Converting notebook __script__.ipynb to html
+[NbConvertApp] Writing 498455 bytes to __results__.html
