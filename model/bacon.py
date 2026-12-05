@@ -17,7 +17,7 @@ from util.visualize_utils import generate_eval_visualizations
 from config import exp_root
 from model.loss import info_nce_logits, SupConLoss, DistillLoss, ContrastiveLearningViewGenerator, get_params_groups
 from copy import deepcopy
-from sklearn.cluster import KMeans
+from model.emeans import EMeans as KMeans
 # from cuml.cluster import KMeans as cuKMeans
 from data.cifar import CustomCIFAR100, cifar_100_root
 import random
@@ -1396,7 +1396,7 @@ def test(model, test_loader, epoch, save_name, args, train_loader):
 
 def evaluate_per_class_accuracy(model, test_loader, known_classes, num_classes, device='cuda'):
     """Evaluate per-class accuracy using K-Means clustering (same as test())."""
-    from sklearn.cluster import KMeans
+    from model.emeans import EMeans as KMeans
     from scipy.optimize import linear_sum_assignment as linear_assignment
 
     model.eval()
@@ -1736,7 +1736,7 @@ def collect_novel_pseudo_from_unlabeled(student_ce, cl_backbone, unlab_loader,
     import torch.nn.functional as F
 
     try:
-        from sklearn.cluster import KMeans
+        from model.emeans import EMeans as KMeans
         from sklearn.metrics import davies_bouldin_score, silhouette_samples
         from scipy.optimize import linear_sum_assignment as linear_assignment
     except Exception as e:
@@ -1798,10 +1798,8 @@ def collect_novel_pseudo_from_unlabeled(student_ce, cl_backbone, unlab_loader,
         km0 = KMeans(n_clusters=K, random_state=0, n_init=10).fit(U_feats[fit_idx])
         km1 = KMeans(n_clusters=K, random_state=1, n_init=10).fit(U_feats[fit_idx])
         cent0 = km0.cluster_centers_
-        d0 = ((U_feats[:, None, :] - cent0[None, :, :]) ** 2).sum(-1)
-        lab0 = d0.argmin(axis=1)
-        d1 = ((U_feats[:, None, :] - km1.cluster_centers_[None, :, :]) ** 2).sum(-1)
-        lab1 = d1.argmin(axis=1)
+        lab0 = km0.predict(U_feats)
+        lab1 = km1.predict(U_feats)
 
         # ---- 3. Align via LABELED nearest-centroid + Hungarian ----
         from torch.utils.data import DataLoader

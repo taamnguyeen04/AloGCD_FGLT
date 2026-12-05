@@ -1,6 +1,6 @@
 import torch
 import numpy as np
-from sklearn.cluster import KMeans
+from model.emeans import EMeans as KMeans
 from logits_adj_utils import compute_est_adjustment
 # from cuml.cluster import KMeans as cuKMeans
 import argparse
