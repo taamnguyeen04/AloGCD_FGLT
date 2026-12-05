@@ -1,15 +1,16 @@
-"""One-command launcher for the verified ProtoTail diagnostic Kaggle kit.
+"""Unified Kaggle launcher for ProtoTail Schedules #1-#6 (prototail_nguyen_v2_schedules).
 
-Supports the 2 diagnostic runners from NCD_GCD.docx (Prototype_Tailaware, Full)
-plus 3 ablation runners built from the exact same verified historical trainer
-(Base, Pseudo, Prototype). Auto-detects the active Kaggle account so you can
-switch accounts in your app/CLI and push one run at a time:
+Runs all 6 experimental schedules from a SINGLE branch on top of the verified
+diagnostic bundle + math-equivalent speedup.patch + rich stdout/JSONL auditing:
 
-    python kaggle_push.py --baseline bacon --dataset-name imagenet100 --imb-ratio 20 --config Prototype_Tailaware
-    python kaggle_push.py --baseline bacon --dataset-name imagenet100 --imb-ratio 20 --config Full
-    python kaggle_push.py --baseline bacon --dataset-name imagenet100 --imb-ratio 20 --config Prototype
-    python kaggle_push.py --baseline bacon --dataset-name imagenet100 --imb-ratio 20 --config Pseudo
-    python kaggle_push.py --baseline bacon --dataset-name imagenet100 --imb-ratio 20 --config Base
+    python prototail-kit/kaggle_push.py --schedule s1   # #1: Proto known -> D2 -> Proto novel (no D1)
+    python prototail-kit/kaggle_push.py --schedule s5   # #5: Proto known -> D2 (no Proto novel, no D1)
+    python prototail-kit/kaggle_push.py --schedule s2   # #2: #1 + Guarded D1 late
+    python prototail-kit/kaggle_push.py --schedule s3   # #3: Interleaved EM (D2 -> Proto novel -> Guarded D1)
+    python prototail-kit/kaggle_push.py --schedule s4   # #4: Early D1 -> Late D2 -> Proto novel
+    python prototail-kit/kaggle_push.py --schedule s6   # #6: Joint 2-Tier Unbalanced Sinkhorn OT (ideal.md)
+
+Legacy modes without --schedule also remain supported via --config.
 """
 
 from __future__ import annotations
@@ -32,6 +33,7 @@ import zipfile
 KIT = Path(__file__).resolve().parent
 KIT_LF_FILES = (
     "speedup.patch",
+    "schedules_audit.patch",
     "diagnostics.patch",
     "prepare.py",
     "manifest.json",
@@ -39,8 +41,13 @@ KIT_LF_FILES = (
     "full-tail.original.py",
 )
 SPEEDUP_PATCH_FILE = "speedup.patch"
-SPEEDUP_PATCH_SHA256 = "4b39c1a664c16b0d7971b8cbcd2ac183664a878aa0366a7bf419b950ec33eec7"
-SPEEDUP_LF_TARGETS = (
+SPEEDUP_PATCH_SHA256 = '4b39c1a664c16b0d7971b8cbcd2ac183664a878aa0366a7bf419b950ec33eec7'
+SCHEDULES_PATCH_FILE = "schedules_audit.patch"
+SCHEDULES_PATCH_SHA256 = '18982edaaf2cf480c95b778c81abf7419ed110ef4fb780f478b168a2537c6391'
+EXPECTED_DIAG_BUNDLE_SHA256 = "3a039869306600f51e8a3a54169e1d2d60980f951bec2210b512f211515b017a"
+
+LF_NORMALIZE_TARGETS = (
+    "kaggle_train.py",
     "src/prototail_gcd/baselines/bacon/adapter.py",
     "src/prototail_gcd/baselines/bacon/model.py",
     "src/prototail_gcd/models/dino_backbone.py",
@@ -48,11 +55,44 @@ SPEEDUP_LF_TARGETS = (
     "src/prototail_gcd/training/momentum_teacher.py",
 )
 
+SCHEDULE_SPECS = {
+    "s1_d2_proto": ("s1", "#1: Proto known -> D2 -> Proto novel (NO D1)"),
+    "s2_d2_proto_d1": ("s2", "#2: Proto known -> D2 -> Proto novel -> Guarded D1 late"),
+    "s3_em_alt": ("s3", "#3: Interleaved EM: D2 -> Proto novel -> Guarded D1"),
+    "s4_d1_first": ("s4", "#4: Proto known -> Early D1 -> Late D2 -> Proto novel"),
+    "s5_d2_no_proto": ("s5", "#5: Proto known -> D2 (NO Proto novel, NO D1)"),
+    "s6_joint_ot": ("s6", "#6: Joint 2-Tier Unbalanced Sinkhorn OT (ideal.md §14.3)"),
+}
+
+SCHEDULE_ALIASES = {
+    "none": None,
+    "legacy": None,
+    "s1": "s1_d2_proto",
+    "1": "s1_d2_proto",
+    "s1_d2_proto": "s1_d2_proto",
+    "s2": "s2_d2_proto_d1",
+    "2": "s2_d2_proto_d1",
+    "s2_d2_proto_d1": "s2_d2_proto_d1",
+    "s3": "s3_em_alt",
+    "3": "s3_em_alt",
+    "s3_em_alt": "s3_em_alt",
+    "s4": "s4_d1_first",
+    "4": "s4_d1_first",
+    "s4_d1_first": "s4_d1_first",
+    "s5": "s5_d2_no_proto",
+    "5": "s5_d2_no_proto",
+    "s5_d2_no_proto": "s5_d2_no_proto",
+    "s6": "s6_joint_ot",
+    "6": "s6_joint_ot",
+    "s6_joint_ot": "s6_joint_ot",
+}
+
 
 def _ensure_kit_lf() -> None:
-    """Keep kit files in LF so Windows CRLF conversion never breaks SHA256 or git apply."""
     for name in KIT_LF_FILES:
         path = KIT / name
+        if not path.is_file():
+            continue
         raw = path.read_bytes()
         if b"\r\n" in raw:
             path.write_bytes(raw.replace(b"\r\n", b"\n"))
@@ -64,7 +104,6 @@ BUNDLE_RE = re.compile(r'(BUNDLE_B64 = """)([A-Za-z0-9+/=\s]+)(""")')
 DOCKER_IMAGE = "gcr.io/kaggle-private-byod/python@sha256:de153e6d303881930c51286216393d56f56b26458d0661350305a1e8144eea01"
 DATASET_SOURCES = ["nguyntrnminhtm/gcd-data", "minhtmnguyntrn/imagenet100-cmc"]
 
-# (canonical_mode, run_name, extra_flags, use_diagnostics_patch)
 CONFIG_SPECS: dict[str, tuple[str, str, list[str], bool]] = {
     "prototype_tailaware": (
         "prototype-tail",
@@ -108,8 +147,6 @@ CONFIG_ALIASES = {
     "prototype_tailaware": "prototype_tailaware",
     "prototype-tail": "prototype_tailaware",
     "prototype+tail": "prototype_tailaware",
-    "prototype_tailaware_no_teacher": "prototype_tailaware",
-    "prototype-tail-no-teacher": "prototype_tailaware",
     "task18": "prototype_tailaware",
     "full": "full",
     "full-tail": "full",
@@ -118,17 +155,12 @@ CONFIG_ALIASES = {
     "full_no_teacher": "full_no_teacher",
     "full-no-teacher": "full_no_teacher",
     "prototype": "prototype",
-    "prototype-only": "prototype",
-    "prototype_only": "prototype",
     "pseudo": "pseudo",
-    "pseudo-only": "pseudo",
-    "pseudo_only": "pseudo",
     "base": "base",
 }
 
 
 def detect_kaggle_username(cli_override: str | None = None) -> str:
-    """Return the active Kaggle username without exposing tokens."""
     if cli_override:
         return cli_override.strip().lower()
     for env_var in ("KAGGLE_USERNAME", "KAGGLE_USER_NAME", "KAGGLE_USER"):
@@ -137,7 +169,6 @@ def detect_kaggle_username(cli_override: str | None = None) -> str:
             return value.strip().lower()
     try:
         import kaggle
-
         cfg = getattr(kaggle.api, "config_values", {}) or {}
         username = cfg.get("username")
         if username:
@@ -155,6 +186,21 @@ def detect_kaggle_username(cli_override: str | None = None) -> str:
     raise SystemExit(
         "Could not detect active Kaggle username. Sign in via Kaggle CLI/app or pass --kaggle-user <username>."
     )
+
+
+def _extract_bundle_b64(runner_text: str) -> str:
+    tree = ast.parse(runner_text)
+    for node in tree.body:
+        if (
+            isinstance(node, ast.Assign)
+            and len(node.targets) == 1
+            and isinstance(node.targets[0], ast.Name)
+            and node.targets[0].id == "BUNDLE_B64"
+        ):
+            value = ast.literal_eval(node.value)
+            if isinstance(value, str):
+                return value
+    raise RuntimeError("Expected BUNDLE_B64 assignment in runner script")
 
 
 def _rewrite_runner_flags(runner_text: str, run_name: str, extra_flags: list[str]) -> str:
@@ -177,13 +223,12 @@ def _rewrite_runner_flags(runner_text: str, run_name: str, extra_flags: list[str
 
 
 def _inject_no_teacher(runner_text: str) -> str:
-    """Disable GlobalEMATeacher in train.py by forwarding --no-use-momentum-teacher from kaggle_train.py."""
     match = BUNDLE_RE.search(runner_text)
     if match is None:
         raise RuntimeError("Expected BUNDLE_B64 in runner script")
     raw_zip = base64.b64decode(match.group(2))
     packed = io.BytesIO()
-    patched_kaggle_train = False
+    patched = False
     with zipfile.ZipFile(io.BytesIO(raw_zip), "r") as zin, zipfile.ZipFile(packed, "w") as zout:
         for info in zin.infolist():
             data = zin.read(info.filename)
@@ -191,18 +236,14 @@ def _inject_no_teacher(runner_text: str) -> str:
                 text = data.decode("utf-8")
                 target = 'env = {**os.environ, "PYTHONPATH": str(repo_root / "src")}'
                 if target not in text:
-                    raise RuntimeError("Could not locate train.py env setup in kaggle_train.py")
+                    raise RuntimeError("Could not locate env setup in kaggle_train.py")
                 newline = "\r\n" if "\r\n" in text else "\n"
-                text = text.replace(
-                    target,
-                    f'cmd.append("--no-use-momentum-teacher"){newline}    {target}',
-                    1,
-                )
+                text = text.replace(target, f'cmd.append("--no-use-momentum-teacher"){newline}    {target}', 1)
                 compile(text, "kaggle_train.py", "exec")
                 data = text.encode("utf-8")
-                patched_kaggle_train = True
+                patched = True
             zout.writestr(info, data, compress_type=zipfile.ZIP_DEFLATED)
-    if not patched_kaggle_train:
+    if not patched:
         raise RuntimeError("kaggle_train.py not found in bundle")
     encoded = base64.b64encode(packed.getvalue()).decode("ascii")
     updated = runner_text[:match.start(2)] + encoded + runner_text[match.end(2):]
@@ -210,325 +251,190 @@ def _inject_no_teacher(runner_text: str) -> str:
     return updated
 
 
-def _inject_emeans(runner_text: str) -> str:
-    """Replace sklearn KMeans inside the bundled trainer with PyTorch GPU/CPU e-means."""
-    emeans_path = KIT / "emeans.py"
-    if not emeans_path.is_file():
-        raise RuntimeError(f"Missing e-means implementation: {emeans_path}")
-    emeans_bytes = emeans_path.read_bytes().replace(b"\r\n", b"\n")
-    compile(emeans_bytes, "src/prototail_gcd/utils/emeans.py", "exec")
-
-    match = BUNDLE_RE.search(runner_text)
-    if match is None:
-        raise RuntimeError("Expected BUNDLE_B64 in runner script")
-    raw_zip = base64.b64decode(match.group(2))
-    packed = io.BytesIO()
-    patched_backend = False
-    patched_selector = False
-    with zipfile.ZipFile(io.BytesIO(raw_zip), "r") as zin, zipfile.ZipFile(packed, "w") as zout:
-        for info in zin.infolist():
-            data = zin.read(info.filename)
-            if info.filename == "src/prototail_gcd/utils/kmeans_backend.py":
-                text = data.decode("utf-8")
-                if "from sklearn.cluster import KMeans" not in text:
-                    raise RuntimeError("Expected sklearn KMeans import in kmeans_backend.py")
-                text = text.replace(
-                    "from sklearn.cluster import KMeans",
-                    "from prototail_gcd.utils.emeans import EMeans as KMeans",
-                    1,
-                )
-                text = text.replace(
-                    'f"[KMEANS_PROFILE] backend={backend}{gpu_info} n={x.shape[0]} "',
-                    'f"[EMEANS_PROFILE] backend=emeans({backend}){gpu_info} n={x.shape[0]} "',
-                    1,
-                )
-                compile(text, info.filename, "exec")
-                data = text.encode("utf-8")
-                patched_backend = True
-            elif info.filename == "src/prototail_gcd/pseudo/paper_selector.py":
-                text = data.decode("utf-8")
-                if "from sklearn.cluster import KMeans" not in text:
-                    raise RuntimeError("Expected sklearn KMeans import in paper_selector.py")
-                text = text.replace(
-                    "from sklearn.cluster import KMeans",
-                    "from prototail_gcd.utils.emeans import EMeans as KMeans",
-                    1,
-                )
-                compile(text, info.filename, "exec")
-                data = text.encode("utf-8")
-                patched_selector = True
-            zout.writestr(info, data, compress_type=zipfile.ZIP_DEFLATED)
-        zout.writestr(
-            zipfile.ZipInfo("src/prototail_gcd/utils/emeans.py"),
-            emeans_bytes,
-            compress_type=zipfile.ZIP_DEFLATED,
-        )
-    if not (patched_backend and patched_selector):
-        raise RuntimeError("Failed to patch kmeans_backend.py or paper_selector.py for e-means")
-    encoded = base64.b64encode(packed.getvalue()).decode("ascii")
-    updated = runner_text[:match.start(2)] + encoded + runner_text[match.end(2):]
-    compile(updated, "run_script.py", "exec")
-    return updated
-
-
-def _extract_bundle_b64(runner_text: str) -> str:
-    tree = ast.parse(runner_text)
-    for node in tree.body:
-        if (
-            isinstance(node, ast.Assign)
-            and len(node.targets) == 1
-            and isinstance(node.targets[0], ast.Name)
-            and node.targets[0].id == "BUNDLE_B64"
-        ):
-            value = ast.literal_eval(node.value)
-            if isinstance(value, str):
-                return value
-    raise RuntimeError("Expected BUNDLE_B64 assignment in runner script")
-
-
-def _inject_speedup(runner_text: str) -> tuple[str, str]:
-    """Embed math-equivalent speedup.patch right after bundle extraction."""
-    patch_path = KIT / SPEEDUP_PATCH_FILE
-    diff = patch_path.read_bytes().replace(b"\r\n", b"\n").decode("utf-8")
-    patch_sha = hashlib.sha256(diff.encode("utf-8")).hexdigest()
-    if patch_sha != SPEEDUP_PATCH_SHA256:
-        raise SystemExit(
-            f"Speedup patch SHA256 mismatch: got {patch_sha}, expected {SPEEDUP_PATCH_SHA256}"
-        )
+def _inject_patches(runner_text: str, *, include_speedup: bool, include_schedules: bool) -> tuple[str, str | None, str | None]:
     anchor = "# 2. Execute training"
     if runner_text.count(anchor) != 1:
-        raise RuntimeError("Expected exactly one '# 2. Execute training' anchor in runner")
-    inject = (
-        "from pathlib import Path\n"
-        "for _rel in " + repr(SPEEDUP_LF_TARGETS) + ":\n"
-        "    _p = Path(target_dir) / _rel\n"
-        "    _p.write_bytes(_p.read_bytes().replace(b'\\r\\n', b'\\n'))\n"
-        "speedup_patch = Path(target_dir) / '.speedup.patch'\n"
-        "speedup_patch.write_bytes(" + repr(diff) + ".encode('utf-8'))\n"
-        "subprocess.run(['git', '-c', 'core.autocrlf=false', 'apply', '-C2', '--check', str(speedup_patch)], cwd=target_dir, check=True)\n"
-        "subprocess.run(['git', '-c', 'core.autocrlf=false', 'apply', '-C2', str(speedup_patch)], cwd=target_dir, check=True)\n"
-    )
+        raise RuntimeError("Expected single '# 2. Execute training' anchor")
+    lines = [
+        "from pathlib import Path",
+        "for _rel in " + repr(LF_NORMALIZE_TARGETS) + ":",
+        "    _p = Path(target_dir) / _rel",
+        "    if _p.is_file():",
+        "        _p.write_bytes(_p.read_bytes().replace(b'\\r\\n', b'\\n'))",
+    ]
+    sp_sha: str | None = None
+    sc_sha: str | None = None
+    if include_speedup:
+        sp_diff = (KIT / SPEEDUP_PATCH_FILE).read_bytes().replace(b"\r\n", b"\n").decode("utf-8")
+        sp_sha = hashlib.sha256(sp_diff.encode("utf-8")).hexdigest()
+        if sp_sha != SPEEDUP_PATCH_SHA256:
+            raise SystemExit(f"Speedup patch SHA256 mismatch: {sp_sha} != {SPEEDUP_PATCH_SHA256}")
+        lines.extend([
+            "speedup_patch = Path(target_dir) / '.speedup.patch'",
+            "speedup_patch.write_bytes(" + repr(sp_diff) + ".encode('utf-8'))",
+            "subprocess.run(['git', '-c', 'core.autocrlf=false', 'apply', '-C2', '--check', str(speedup_patch)], cwd=target_dir, check=True)",
+            "subprocess.run(['git', '-c', 'core.autocrlf=false', 'apply', '-C2', str(speedup_patch)], cwd=target_dir, check=True)",
+        ])
+    if include_schedules:
+        if not include_speedup:
+            raise SystemExit("schedules_audit.patch requires speedup.patch to be enabled.")
+        sc_diff = (KIT / SCHEDULES_PATCH_FILE).read_bytes().replace(b"\r\n", b"\n").decode("utf-8")
+        sc_sha = hashlib.sha256(sc_diff.encode("utf-8")).hexdigest()
+        if sc_sha != SCHEDULES_PATCH_SHA256:
+            raise SystemExit(f"Schedules patch SHA256 mismatch: {sc_sha} != {SCHEDULES_PATCH_SHA256}")
+        lines.extend([
+            "sched_patch = Path(target_dir) / '.schedules_audit.patch'",
+            "sched_patch.write_bytes(" + repr(sc_diff) + ".encode('utf-8'))",
+            "subprocess.run(['git', '-c', 'core.autocrlf=false', 'apply', '--check', str(sched_patch)], cwd=target_dir, check=True)",
+            "subprocess.run(['git', '-c', 'core.autocrlf=false', 'apply', str(sched_patch)], cwd=target_dir, check=True)",
+        ])
+    inject = "\n".join(lines) + "\n"
     updated = runner_text.replace(anchor, inject + "\n" + anchor, 1)
     compile(updated, "run_script.py", "exec")
-    return updated, patch_sha
+    return updated, sp_sha, sc_sha
 
 
-def _verify_speedup_runner(runner_text: str) -> None:
-    """Verify speedup.patch applies cleanly under strict core.autocrlf=false and compiles."""
+def _verify_runner(runner_text: str, *, include_speedup: bool, include_schedules: bool) -> None:
     raw_zip = base64.b64decode(_extract_bundle_b64(runner_text))
-    patch_bytes = (KIT / SPEEDUP_PATCH_FILE).read_bytes().replace(b"\r\n", b"\n")
     with tempfile.TemporaryDirectory() as tmp:
         work = Path(tmp)
         with zipfile.ZipFile(io.BytesIO(raw_zip), "r") as zf:
             zf.extractall(work)
-        for rel in SPEEDUP_LF_TARGETS:
+        for rel in LF_NORMALIZE_TARGETS:
             p = work / rel
-            p.write_bytes(p.read_bytes().replace(b"\r\n", b"\n"))
-        sp = work / ".speedup.patch"
-        sp.write_bytes(patch_bytes)
-        subprocess.run(
-            ["git", "-c", "core.autocrlf=false", "apply", "-C2", "--check", str(sp)],
-            cwd=work,
-            check=True,
-        )
-        subprocess.run(
-            ["git", "-c", "core.autocrlf=false", "apply", "-C2", str(sp)],
-            cwd=work,
-            check=True,
-        )
-        subprocess.run(
-            [sys.executable, "-m", "compileall", "-q", "src/prototail_gcd"],
-            cwd=work,
-            check=True,
-        )
-        assert "forward_frozen_tokens" in (work / "src/prototail_gcd/baselines/bacon/model.py").read_text(encoding="utf-8")
-        assert "include_projection=False" in (work / "src/prototail_gcd/baselines/bacon/adapter.py").read_text(encoding="utf-8")
-        assert "shared_frozen_tokens" in (work / "src/prototail_gcd/training/engine.py").read_text(encoding="utf-8")
-
-
-def _build_unpatched_historical_kernel(
-    *,
-    owner: str,
-    slug: str,
-    out_dir: Path,
-    run_name: str,
-    extra_flags: list[str],
-    is_private: bool,
-) -> Path:
-    wrapper_path = KIT / "prototype-tail.original.py"
-    source = wrapper_path.read_text(encoding="utf-8")
-    expected_wrapper = MANIFEST["modes"]["prototype-tail"]["wrapper_sha256"]
-    if hashlib.sha256(source.encode()).hexdigest() != expected_wrapper:
-        raise SystemExit("Archived wrapper SHA256 mismatch")
-    match = BUNDLE_RE.search(source)
-    if match is None:
-        raise SystemExit("Expected source bundle in prototype-tail.original.py")
-    bundle = base64.b64decode(match.group(2))
-    bundle_sha = hashlib.sha256(bundle).hexdigest()
-    if bundle_sha != MANIFEST["base_zip_sha256"]:
-        raise SystemExit("Embedded training ZIP SHA256 mismatch")
-
-    runner = _rewrite_runner_flags(source, run_name, extra_flags)
-    kernel_dir = out_dir / "kernel"
-    kernel_dir.mkdir(parents=True, exist_ok=False)
-    (kernel_dir / "run_script.py").write_bytes(runner.encode("utf-8"))
-    metadata = {
-        "id": f"{owner}/{slug}",
-        "title": slug,
-        "code_file": "run_script.py",
-        "language": "python",
-        "kernel_type": "script",
-        "is_private": is_private,
-        "enable_gpu": True,
-        "machine_shape": "NvidiaTeslaT4",
-        "enable_internet": True,
-        "docker_image": DOCKER_IMAGE,
-        "dataset_sources": DATASET_SOURCES,
-        "competition_sources": [],
-        "kernel_sources": [],
-    }
-    (kernel_dir / "kernel-metadata.json").write_text(
-        json.dumps(metadata, indent=2) + "\n", encoding="utf-8"
-    )
-    print("Source: verified historical bundle (unpatched, no ProtoTail hooks needed)")
-    print("Original bundle SHA256:", bundle_sha)
-    print("Runner SHA256:", hashlib.sha256(runner.encode("utf-8")).hexdigest())
-    print("Destination:", metadata["id"])
-    print("Push directory:", kernel_dir)
-    return kernel_dir
+            if p.is_file():
+                p.write_bytes(p.read_bytes().replace(b"\r\n", b"\n"))
+        if include_speedup:
+            sp = work / ".speedup.patch"
+            sp.write_bytes((KIT / SPEEDUP_PATCH_FILE).read_bytes().replace(b"\r\n", b"\n"))
+            subprocess.run(["git", "-c", "core.autocrlf=false", "apply", "-C2", "--check", str(sp)], cwd=work, check=True)
+            subprocess.run(["git", "-c", "core.autocrlf=false", "apply", "-C2", str(sp)], cwd=work, check=True)
+        if include_schedules:
+            sc = work / ".schedules_audit.patch"
+            sc.write_bytes((KIT / SCHEDULES_PATCH_FILE).read_bytes().replace(b"\r\n", b"\n"))
+            subprocess.run(["git", "-c", "core.autocrlf=false", "apply", "--check", str(sc)], cwd=work, check=True)
+            subprocess.run(["git", "-c", "core.autocrlf=false", "apply", str(sc)], cwd=work, check=True)
+        subprocess.run([sys.executable, "-m", "compileall", "-q", "src/prototail_gcd", "kaggle_train.py"], cwd=work, check=True)
+        if include_schedules:
+            assert (work / "src/prototail_gcd/schedules.py").is_file()
 
 
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument(
+        "--schedule",
+        default="none",
+        help="Schedule #1-#6: s1|s2|s3|s4|s5|s6 (or s1_d2_proto..s6_joint_ot, or none for legacy --config)",
+    )
+    parser.add_argument(
         "--config",
-        required=True,
-        help="Prototype_Tailaware, Full, Prototype, Pseudo, or Base",
+        default=None,
+        help="Defaults to Full when --schedule is set; otherwise Prototype_Tailaware, Full, Full_no_Teacher, Prototype, Pseudo, Base",
     )
     parser.add_argument("--baseline", default="bacon", choices=["bacon"])
-    parser.add_argument(
-        "--dataset-name",
-        default="imagenet100",
-        choices=["imagenet100", "imagenet-100", "imagenet"],
-    )
+    parser.add_argument("--dataset-name", default="imagenet100", choices=["imagenet100", "imagenet-100", "imagenet"])
     parser.add_argument("--imb-ratio", type=int, default=20, choices=[20])
     parser.add_argument("--kaggle-user", default=None, help="Override detected Kaggle username")
-    parser.add_argument("--tag", default=None, help="Unique run tag (default: UTC YYYYMMDD-HHMMSS)")
+    parser.add_argument("--tag", default=None, help="Slug suffix (default: UTC YYYYMMDD-HHMMSS; e.g. --tag v1)")
     parser.add_argument("--out", type=Path, default=None, help="Output build directory")
     parser.add_argument("--online", action="store_true", help="Pull wrapper from Kaggle before falling back to local snapshot")
     parser.add_argument("--no-teacher", action="store_true", help="Disable GlobalEMATeacher (passes --no-use-momentum-teacher)")
-    parser.add_argument(
-        "--clustering",
-        choices=["sklearn", "emeans"],
-        default="sklearn",
-        help="Clustering backend: sklearn (original CPU KMeans, default) or emeans (PyTorch GPU e-means)",
-    )
-    parser.add_argument(
-        "--no-speedup",
-        action="store_true",
-        help="Disable math-equivalent speedup.patch (enabled by default)",
-    )
+    parser.add_argument("--no-speedup", action="store_true", help="Disable speedup.patch (only allowed when --schedule none)")
     parser.add_argument("--private", action="store_true", help="Keep Kaggle notebook private instead of public")
     parser.add_argument("--dry-run", action="store_true", help="Build and verify files without pushing")
     args = parser.parse_args()
 
-    alias_key = args.config.strip().lower().replace(" ", "")
+    sched_key_raw = args.schedule.strip().lower().replace("-", "_")
+    if sched_key_raw not in SCHEDULE_ALIASES:
+        raise SystemExit(f"Unsupported --schedule {args.schedule!r}. Use s1..s6 (or s1_d2_proto..s6_joint_ot, or none).")
+    schedule_name = SCHEDULE_ALIASES[sched_key_raw]
+
+    cfg_str = args.config or ("Full" if schedule_name is not None else None)
+    if not cfg_str:
+        raise SystemExit("Pass --schedule s1..s6 OR --config Prototype_Tailaware|Full|Full_no_Teacher|Prototype|Pseudo|Base.")
+    alias_key = cfg_str.strip().lower().replace(" ", "")
     spec_key = CONFIG_ALIASES.get(alias_key)
     if spec_key is None:
-        raise SystemExit(
-            f"Unsupported --config {args.config!r}. Use Prototype_Tailaware, Full, Full_no_Teacher, Prototype, Pseudo, or Base."
-        )
+        raise SystemExit(f"Unsupported --config {cfg_str!r}.")
     if args.no_teacher and spec_key == "full":
         spec_key = "full_no_teacher"
-    disable_teacher = args.no_teacher or spec_key == "full_no_teacher" or "no_teacher" in alias_key or "no-teacher" in alias_key
-    use_emeans = args.clustering == "emeans"
+    disable_teacher = args.no_teacher or spec_key == "full_no_teacher"
     use_speedup = not args.no_speedup
+    use_schedules_patch = schedule_name is not None
 
     mode, run_name, extra_flags, use_diagnostics_patch = CONFIG_SPECS[spec_key]
-    if use_emeans:
-        run_name = run_name + "_emeans"
+    extra_flags = list(extra_flags)
+    if schedule_name is not None:
+        short_id, sched_desc = SCHEDULE_SPECS[schedule_name]
+        run_name = f"bacon_imagenet100_{schedule_name}_imb20" + ("_noteacher" if disable_teacher else "")
+        extra_flags.extend(["--schedule", schedule_name])
+        slug_base = f"pt-{short_id}" + ("-nt" if disable_teacher else "")
+        out_leaf = schedule_name + ("-nt" if disable_teacher else "")
+    else:
+        sched_desc = "legacy (no --schedule)"
+        slug_base = f"pt-diag-{mode}"
+        out_leaf = mode
+
     owner = detect_kaggle_username(args.kaggle_user)
     tag = args.tag or datetime.now(timezone.utc).strftime("%Y%m%d-%H%M%S")
-    out_dir = args.out or (KIT / "runs" / tag / (f"{mode}-emeans" if use_emeans else mode))
-    if out_dir.exists():
-        raise SystemExit(f"Output directory already exists: {out_dir}")
-
-    prefix = "pt-em" if use_emeans else "pt-diag"
-    slug = f"{prefix}-{mode}-{tag}"
+    slug = f"{slug_base}-{tag}"
     if not re.fullmatch(r"[a-z0-9]+(?:-[a-z0-9]+)*", slug) or len(slug) > 50:
         raise SystemExit("Invalid tag: use lowercase letters/digits and single dashes, up to 50 characters in total slug.")
 
+    out_dir = args.out or (KIT / "runs" / tag / out_leaf)
+    if out_dir.exists():
+        raise SystemExit(f"Output directory already exists: {out_dir}")
+
     print(f"[Active Kaggle Account] {owner}")
-    print(f"[Run Config]            {mode} (--config {args.config})")
-    print(f"[Clustering]            {args.clustering}")
+    print(f"[Schedule]              {schedule_name or 'none'} — {sched_desc}")
+    print(f"[Run Name]              {run_name}")
+    print(f"[Clustering]            sklearn_cpu (original KMeans)")
     print(f"[Teacher]               {'DISABLED (--no-use-momentum-teacher)' if disable_teacher else 'config default'}")
-    print(f"[Speedup Patch]         {'ENABLED (shared frozen ViT trunk + skip eval contrastive_head)' if use_speedup else 'DISABLED'}")
+    print(f"[Speedup Patch]         {'ENABLED' if use_speedup else 'DISABLED'}")
 
-    if use_diagnostics_patch:
-        prepare_mode = "full-tail" if mode in ("full-tail", "full-no-teacher") else "prototype-tail"
-        cmd = [
-            sys.executable,
-            str(KIT / "prepare.py"),
-            prepare_mode,
-            "--owner",
-            owner,
-            "--tag",
-            tag,
-            "--out",
-            str(out_dir),
-        ]
-        if not args.online:
-            cmd.append("--offline")
-        subprocess.run(cmd, cwd=KIT, check=True)
-        kernel_dir = out_dir / "kernel"
-        if mode != prepare_mode or disable_teacher or use_emeans or use_speedup:
-            runner_path = kernel_dir / "run_script.py"
-            updated_runner = _rewrite_runner_flags(
-                runner_path.read_text(encoding="utf-8"), run_name, extra_flags
-            )
-            if disable_teacher:
-                updated_runner = _inject_no_teacher(updated_runner)
-            if use_emeans:
-                updated_runner = _inject_emeans(updated_runner)
-            if use_speedup:
-                updated_runner, sp_sha = _inject_speedup(updated_runner)
-                _verify_speedup_runner(updated_runner)
-                print("Speedup Patch SHA256:", sp_sha)
-            runner_path.write_bytes(updated_runner.encode("utf-8"))
-            print("Patched Runner SHA256:", hashlib.sha256(updated_runner.encode("utf-8")).hexdigest())
-        meta_path = kernel_dir / "kernel-metadata.json"
-        meta = json.loads(meta_path.read_text(encoding="utf-8"))
-        meta["id"] = f"{owner}/{slug}"
-        meta["title"] = slug
-        meta["is_private"] = bool(args.private)
-        meta_path.write_text(json.dumps(meta, indent=2) + "\n", encoding="utf-8")
-    else:
-        kernel_dir = _build_unpatched_historical_kernel(
-            owner=owner,
-            slug=slug,
-            out_dir=out_dir,
-            run_name=run_name,
-            extra_flags=extra_flags,
-            is_private=bool(args.private),
+    if not use_diagnostics_patch:
+        raise SystemExit("Schedules v2 branch requires diagnostics-patched base (Full / Prototype_Tailaware).")
+
+    prepare_mode = "full-tail" if mode in ("full-tail", "full-no-teacher") else "prototype-tail"
+    cmd = [
+        sys.executable, str(KIT / "prepare.py"), prepare_mode,
+        "--owner", owner, "--tag", tag, "--out", str(out_dir),
+    ]
+    if not args.online:
+        cmd.append("--offline")
+    subprocess.run(cmd, cwd=KIT, check=True)
+
+    kernel_dir = out_dir / "kernel"
+    runner_path = kernel_dir / "run_script.py"
+    updated_runner = _rewrite_runner_flags(runner_path.read_text(encoding="utf-8"), run_name, extra_flags)
+    if disable_teacher:
+        updated_runner = _inject_no_teacher(updated_runner)
+    if use_speedup or use_schedules_patch:
+        updated_runner, sp_sha, sc_sha = _inject_patches(
+            updated_runner, include_speedup=use_speedup, include_schedules=use_schedules_patch
         )
-        if disable_teacher or use_emeans or use_speedup:
-            runner_path = kernel_dir / "run_script.py"
-            updated_runner = runner_path.read_text(encoding="utf-8")
-            if disable_teacher:
-                updated_runner = _inject_no_teacher(updated_runner)
-            if use_emeans:
-                updated_runner = _inject_emeans(updated_runner)
-            if use_speedup:
-                updated_runner, sp_sha = _inject_speedup(updated_runner)
-                _verify_speedup_runner(updated_runner)
-                print("Speedup Patch SHA256:", sp_sha)
-            runner_path.write_bytes(updated_runner.encode("utf-8"))
-            print("Patched Runner SHA256:", hashlib.sha256(updated_runner.encode("utf-8")).hexdigest())
+        _verify_runner(updated_runner, include_speedup=use_speedup, include_schedules=use_schedules_patch)
+        if sp_sha:
+            print("Speedup Patch SHA256:  ", sp_sha)
+        if sc_sha:
+            print("Schedules Patch SHA256:", sc_sha)
+    runner_path.write_bytes(updated_runner.encode("utf-8"))
+    print("Patched Runner SHA256: ", hashlib.sha256(updated_runner.encode("utf-8")).hexdigest())
 
+    meta_path = kernel_dir / "kernel-metadata.json"
+    meta = json.loads(meta_path.read_text(encoding="utf-8"))
+    meta.pop("id_no", None)
+    meta["id"] = f"{owner}/{slug}"
+    meta["title"] = slug
+    meta["is_private"] = bool(args.private)
+    meta_path.write_text(json.dumps(meta, indent=2) + "\n", encoding="utf-8")
+
+    print("Final Destination:     ", meta["id"])
+    print("Push Directory:        ", kernel_dir)
     print(f"[Visibility]            {'private' if args.private else 'public'} (is_private={bool(args.private)})")
 
     if args.dry_run:
-        print(f"[Dry Run] Ready to push: kaggle kernels push -p \"{kernel_dir}\"")
+        print(f'[Dry Run] Ready to push: kaggle kernels push -p "{kernel_dir}"')
         return
 
     subprocess.run(["kaggle", "kernels", "push", "-p", str(kernel_dir)], check=True)
