@@ -1,0 +1,1715 @@
+diff --git a/kaggle_train.py b/kaggle_train.py
+index 9ee177a..8b9bb15 100644
+--- a/kaggle_train.py
++++ b/kaggle_train.py
+@@ -455,6 +455,44 @@ def main() -> None:
+         default=None,
+         help="Unified experiment schedule (s1_d2_proto..s6_joint_ot)",
+     )
++    parser.add_argument(
++        "--v3-mode",
++        type=str,
++        default=None,
++        help="V3 root-fix mode: e1_bacon | e1_proto | e2_part_fix | e3_part_cluster_pseudo",
++    )
++    parser.add_argument(
++        "--detach-part-backbone",
++        action="store_true",
++        default=False,
++        help="Detach patch_tokens before LatentPartModule",
++    )
++    parser.add_argument(
++        "--eval-kmeans-restarts",
++        type=int,
++        default=None,
++        help="Number of KMeans seeds to average per eval",
++    )
++    parser.add_argument(
++        "--consensus-restarts",
++        type=int,
++        default=None,
++        help="Number of independent SS-KMeans restarts for E3 consensus",
++    )
++    parser.add_argument(
++        "--consensus-threshold",
++        type=float,
++        default=None,
++        help="Per-sample consensus threshold for E3 (default 0.8)",
++    )
++    parser.add_argument(
++        "--use-momentum-teacher",
++        "--use_momentum_teacher",
++        dest="use_momentum_teacher",
++        action=argparse.BooleanOptionalAction,
++        default=None,
++        help="Explicitly enable/disable GlobalEMATeacher",
++    )
+     parser.add_argument("--kaggle-user", "--kaggle_user", dest="kaggle_user", type=str, default=None, help="Kaggle username/account name override")
+     parser.add_argument(
+         "--dinov2-repo",
+@@ -619,6 +657,20 @@ def main() -> None:
+         cmd.extend(["--known-frequency-mapping", str(args.known_frequency_mapping)])
+     if getattr(args, "schedule", None):
+         cmd.extend(["--schedule", str(args.schedule)])
++    if getattr(args, "v3_mode", None):
++        cmd.extend(["--v3-mode", str(args.v3_mode)])
++    if getattr(args, "detach_part_backbone", False):
++        cmd.append("--detach-part-backbone")
++    if getattr(args, "eval_kmeans_restarts", None) is not None:
++        cmd.extend(["--eval-kmeans-restarts", str(args.eval_kmeans_restarts)])
++    if getattr(args, "consensus_restarts", None) is not None:
++        cmd.extend(["--consensus-restarts", str(args.consensus_restarts)])
++    if getattr(args, "consensus_threshold", None) is not None:
++        cmd.extend(["--consensus-threshold", str(args.consensus_threshold)])
++    if getattr(args, "use_momentum_teacher", None) is True:
++        cmd.append("--use-momentum-teacher")
++    elif getattr(args, "use_momentum_teacher", None) is False:
++        cmd.append("--no-use-momentum-teacher")
+     if args.lr is not None:
+         cmd.extend(["--lr", str(args.lr)])
+     if args.fp16:
+diff --git a/src/prototail_gcd/baselines/bacon/adapter.py b/src/prototail_gcd/baselines/bacon/adapter.py
+index 24e515c..1e8286e 100644
+--- a/src/prototail_gcd/baselines/bacon/adapter.py
++++ b/src/prototail_gcd/baselines/bacon/adapter.py
+@@ -279,8 +279,14 @@ class BaConAdapter:
+         unlabeled_mask = ~mask
+         pseudo_loss = class_logits.sum() * 0.0
+         schedule_spec = context.get("schedule_spec")
++        v3_spec = context.get("v3_spec")
+         auditor = context.get("schedule_auditor")
+-        inline_mode = schedule_spec.inline_pseudo_mode if schedule_spec is not None else "legacy"
++        if v3_spec is not None and v3_spec.inline_pseudo_mode == "off":
++            inline_mode = "off"
++        elif schedule_spec is not None:
++            inline_mode = schedule_spec.inline_pseudo_mode
++        else:
++            inline_mode = "legacy"
+ 
+         if inline_mode == "joint_ot" and unlabeled_mask.any() and num_views >= 2:
+             ot_assigner = context.get("ot_assigner")
+@@ -308,7 +314,10 @@ class BaConAdapter:
+                     )
+         else:
+             known_class_count = int(context.get("num_known_classes", 100))
+-            if inline_mode == "after_d2_novel_only":
++            if inline_mode == "off":
++                inline_active = False
++                allow_inline_known = False
++            elif inline_mode == "after_d2_novel_only":
+                 has_d2_novel = store is not None and any(int(c) >= known_class_count for c in store.export_state().values())
+                 inline_active = enable_pseudo and has_d2_novel and unlabeled_mask.any() and num_views >= 2
+                 allow_inline_known = False
+@@ -543,7 +552,16 @@ class BaConAdapter:
+             strength=float(config["logit_adjustment_strength"]),
+         )
+         model.train()
+-        if epoch == 0 and bool(context.get("gate_warm_start_from_support", False)):
++        v3_spec = context.get("v3_spec")
++        if v3_spec is not None and v3_spec.fixed_capacity_gates and hasattr(model, "prototail"):
++            targets = model.prototail.prototypes.set_fixed_gates_from_frequencies(frequencies)
++            print(
++                f"[FIXED GATE] Epoch {epoch + 1}: Deterministic Matryoshka slot weights updated | "
++                f"Head cap={targets.max().item():.2f}, Tail cap={targets.min().item():.2f}, "
++                f"Mean open={model.prototail.prototypes.gates().sum(dim=-1).mean().item():.2f}",
++                flush=True,
++            )
++        elif epoch == 0 and bool(context.get("gate_warm_start_from_support", False)):
+             if hasattr(model, "prototail"):
+                 model.prototail.prototypes.warm_start_from_estimated_support(frequencies)
+                 targets = model.prototail.prototypes.target_capacities(frequencies)
+diff --git a/src/prototail_gcd/methods/prototail.py b/src/prototail_gcd/methods/prototail.py
+index 2d98fe6..66b328f 100644
+--- a/src/prototail_gcd/methods/prototail.py
++++ b/src/prototail_gcd/methods/prototail.py
+@@ -68,10 +68,36 @@ class PartPrototypeBank(nn.Module):
+         )
+         self.gate_logits = nn.Parameter(torch.zeros(num_classes, num_slots))
+         nn.init.constant_(self.gate_logits, -1.0)
++        self.register_buffer(
++            "fixed_gates",
++            torch.ones(num_classes, num_slots, dtype=torch.float32),
++        )
++        self.use_fixed_gates: bool = False
+ 
+     def gates(self) -> torch.Tensor:
++        if self.use_fixed_gates:
++            return self.fixed_gates
+         return torch.sigmoid(self.gate_logits)
+ 
++    @torch.no_grad()
++    def set_fixed_gates_from_frequencies(self, frequencies: torch.Tensor) -> torch.Tensor:
++        """Fix 4: deterministic Matryoshka slot weights from target_capacities(frequencies).
++
++        For target capacity t_c in [1, num_slots], slot m gets clip(t_c - m, 0, 1):
++        slot 0 is open for all classes (shared universal part for tail classes),
++        slots 1..M-1 open progressively for medium/head classes. Sum equals t_c exactly.
++        """
++        target = self.target_capacities(frequencies.to(self.fixed_gates.device).float())
++        slots = torch.arange(
++            self.num_slots,
++            device=self.fixed_gates.device,
++            dtype=target.dtype,
++        ).unsqueeze(0)
++        weights = (target.unsqueeze(-1) - slots).clamp(0.0, 1.0)
++        self.fixed_gates.copy_(weights.to(self.fixed_gates.dtype))
++        self.use_fixed_gates = True
++        return target
++
+     def target_capacities(self, frequencies: torch.Tensor) -> torch.Tensor:
+         """Paper Appendix B: log-min-max support -> [1, num_slots]."""
+         if frequencies.ndim != 1 or frequencies.numel() != self.num_classes:
+@@ -114,6 +140,11 @@ class PartPrototypeBank(nn.Module):
+             parts,
+             normalized_prototypes,
+         )
++        if self.use_fixed_gates:
++            g = gates.to(dtype=similarities.dtype)
++            scores = (similarities * g.unsqueeze(0)).sum(dim=-1)
++            scores = scores / (g.sum(dim=-1).unsqueeze(0) + 1e-6)
++            return scores, similarities, g
+         # Top-k hard gate selection with a straight-through estimator.
+         # Soft multiply-then-divide (scores = sum(sim*g) / sum(g)) is invariant
+         # to a uniform gate rescale, so every slot's gradient was identical and
+@@ -275,9 +306,10 @@ class ProtoTailPlugin:
+         classifier, patch_branch = self._branches(output)
+         if classifier.logits is None or patch_branch.patch_tokens is None:
+             raise ValueError("ProtoTail received incomplete baseline outputs")
+-        parts, attention = self._components().parts(
+-            patch_branch.patch_tokens
+-        )
++        patch_tokens = patch_branch.patch_tokens
++        if bool(self.config.get("detach_part_backbone", False)):
++            patch_tokens = patch_tokens.detach()
++        parts, attention = self._components().parts(patch_tokens)
+         part_scores, _similarities, gates = self._components().prototypes(parts)
+         auxiliary = dict(output.auxiliary)
+         auxiliary["prototail"] = {
+@@ -328,72 +360,154 @@ class ProtoTailPlugin:
+         is_simgcd = "student" in output.branches
+         has_labeled = bool(torch.any(labeled))
+         losses: dict[str, torch.Tensor] = {}
+-        if is_simgcd:
++        v3_spec = context.get("v3_spec")
++        epoch = int(context["epoch"])
++
++        if v3_spec is not None and v3_spec.use_part_unlabeled_distill:
++            # Fix 1 (root fix): train part_scores across ALL views with BaCon's exact
++            # classification objective (0 new hyperparameters):
++            #   (1 - sup_w) * (DistillLoss(part_scores, part_scores.detach())
++            #                  + dist_w * distribution_regularizer(part_scores, freq))
++            #   + sup_w * CE(part_scores_sup / student_temp, labels_sup)
++            # No global_logits shortcut and no 45%-New head teacher poisoning.
++            from prototail_gcd.baselines.bacon.losses import distribution_regularizer
++
+             view_count = logits.shape[0] // batch_size
+-            fused_logits = (
+-                logits
+-                + float(self.config.get("part_weight", 0.5)) * part_scores
++            student_temp = float(
++                context.get("baseline_student_temp", self.config.get("temperature", 0.1))
+             )
+-            repeated_mask = labeled.repeat(view_count)
+-            supervised_logits = fused_logits[repeated_mask]
+-            supervised_labels = labels.repeat(view_count)[repeated_mask]
+-        else:
+-            fused_logits = (
+-                logits[:batch_size]
+-                + float(self.config.get("part_weight", 0.5))
+-                * part_scores[:batch_size]
++            sup_weight = float(context.get("baseline_supervised_weight", 0.35))
++            dist_weight = float(context.get("baseline_distribution_loss_weight", 1.0))
++            dist_power = float(context.get("baseline_distribution_power", 1.1))
++
++            # In E3 (cluster_pseudo_enabled, NO D1), batch.labeled_mask holds original known GT
++            # plus high-consensus novel clusters; in E2 it equals original_labeled_mask.
++            sup_mask_1v = (
++                torch.as_tensor(batch.labeled_mask, device=logits.device).bool()
++                if v3_spec.cluster_pseudo_enabled
++                else labeled
+             )
+-            supervised_logits = fused_logits[labeled]
+-            supervised_labels = labels[labeled]
++            repeated_sup_mask = sup_mask_1v.repeat(view_count)
++            if bool(torch.any(repeated_sup_mask)):
++                part_sup_logits = part_scores[repeated_sup_mask] / student_temp
++                if bool(
++                    self.config.get(
++                        "use_logit_adjust",
++                        context.get("use_logit_adjust", False),
++                    )
++                ):
++                    adjustment = context.get("logit_adjustment")
++                    if adjustment is not None:
++                        part_sup_logits = part_sup_logits - torch.as_tensor(
++                            adjustment,
++                            device=logits.device,
++                            dtype=logits.dtype,
++                        )
++                part_sup_ce = F.cross_entropy(
++                    part_sup_logits,
++                    labels.repeat(view_count)[repeated_sup_mask],
++                )
++            else:
++                part_sup_ce = part_scores.sum() * 0.0
++
++            criterion = context.get("cluster_criterion")
++            if criterion is not None and view_count >= 2:
++                part_distill = criterion(
++                    part_scores,
++                    part_scores.detach(),
++                    epoch,
++                )
++            else:
++                part_distill = part_scores.sum() * 0.0
+ 
+-        if has_labeled:
+-            scaled_fused = supervised_logits / float(
+-                self.config.get("temperature", 0.1)
+-            )
+-            if bool(
+-                self.config.get(
+-                    "use_logit_adjust",
+-                    context.get("use_logit_adjust", False),
++            frequencies = context.get("estimated_frequencies")
++            if frequencies is None:
++                frequencies = context.get("class_frequencies")
++            if frequencies is not None:
++                freq_t = torch.as_tensor(
++                    frequencies,
++                    device=part_scores.device,
++                    dtype=part_scores.dtype,
+                 )
+-            ):
+-                adjustment = context.get("logit_adjustment")
+-                if adjustment is None:
+-                    raise RuntimeError(
+-                        "ProtoTail logit adjustment is enabled but "
+-                        "logit_adjustment is missing"
+-                    )
+-                scaled_fused = scaled_fused - torch.as_tensor(
+-                    adjustment,
+-                    device=logits.device,
+-                    dtype=logits.dtype,
++                part_dist_reg = distribution_regularizer(
++                    part_scores,
++                    freq_t,
++                    temperature=student_temp,
++                    power=dist_power,
+                 )
+-            losses["part_classification"] = F.cross_entropy(
+-                scaled_fused,
+-                supervised_labels,
++            else:
++                part_dist_reg = part_scores.sum() * 0.0
++
++            losses["part_sup_ce"] = part_sup_ce
++            losses["part_distill"] = part_distill
++            losses["part_dist_reg"] = part_dist_reg
++            losses["part_classification"] = (
++                (1.0 - sup_weight) * (part_distill + dist_weight * part_dist_reg)
++                + sup_weight * part_sup_ce
+             )
+         else:
+-            losses["part_classification"] = logits.sum() * 0.0
++            if is_simgcd:
++                view_count = logits.shape[0] // batch_size
++                fused_logits = (
++                    logits
++                    + float(self.config.get("part_weight", 0.5)) * part_scores
++                )
++                repeated_mask = labeled.repeat(view_count)
++                supervised_logits = fused_logits[repeated_mask]
++                supervised_labels = labels.repeat(view_count)[repeated_mask]
++            else:
++                fused_logits = (
++                    logits[:batch_size]
++                    + float(self.config.get("part_weight", 0.5))
++                    * part_scores[:batch_size]
++                )
++                supervised_logits = fused_logits[labeled]
++                supervised_labels = labels[labeled]
++
++            if has_labeled:
++                scaled_fused = supervised_logits / float(
++                    self.config.get("temperature", 0.1)
++                )
++                if bool(
++                    self.config.get(
++                        "use_logit_adjust",
++                        context.get("use_logit_adjust", False),
++                    )
++                ):
++                    adjustment = context.get("logit_adjustment")
++                    if adjustment is None:
++                        raise RuntimeError(
++                            "ProtoTail logit adjustment is enabled but "
++                            "logit_adjustment is missing"
++                        )
++                    scaled_fused = scaled_fused - torch.as_tensor(
++                        adjustment,
++                        device=logits.device,
++                        dtype=logits.dtype,
++                    )
++                losses["part_classification"] = F.cross_entropy(
++                    scaled_fused,
++                    supervised_labels,
++                )
++            else:
++                losses["part_classification"] = logits.sum() * 0.0
+ 
+         gates = values["gates"]
+-        epoch = int(context["epoch"])
+-        # g*(1-g) removed: it has fixed points at g≈0.27/0.73 with gradient
+-        # 0.32 that dominated the ~1e-4 CE gradients and pinned gates at the
+-        # regularizer's equilibrium instead of the capacity targets
+-        # (gate_max frozen at 0.656→0.670 while dist_gate grew 0.14→0.58,
+-        # i.e. gates DRIFTED AWAY from targets). Keep only the sum-bound
+-        # hinge, which agrees with the capacity objective.
++        use_fixed_gates = bool(v3_spec is not None and v3_spec.fixed_capacity_gates)
+         gate_regularization = logits.sum() * 0.0
+-        if is_simgcd or has_labeled:
++        if (not use_fixed_gates) and (is_simgcd or has_labeled):
+             gate_regularization = F.relu(
+                 1.0 - gates.sum(dim=-1)
+             ).mean() * float(self.config.get("gate_bound_weight", 0.05))
+         losses["gate_regularization"] = gate_regularization
+ 
+-        capacity_weight = float(
+-            self.config.get("capacity_regularization_weight", 0.0)
++        capacity_weight = (
++            0.0
++            if use_fixed_gates
++            else float(self.config.get("capacity_regularization_weight", 0.0))
+         )
+         capacity_loss = logits.sum() * 0.0
+-        if capacity_weight > 0 and (is_simgcd or has_labeled):
++        if (not use_fixed_gates) and capacity_weight > 0 and (is_simgcd or has_labeled):
+             frequencies = context.get("estimated_frequencies")
+             if frequencies is None:
+                 frequencies = context.get("class_frequencies")
+@@ -513,6 +627,9 @@ class ProtoTailPlugin:
+                     ),
+                 }
+             )
++        if bool(self.config.get("fixed_capacity_gates", False)):
++            components.prototypes.gate_logits.requires_grad_(False)
++            return {"part": part_groups}
+         return {
+             "part": part_groups,
+             "gate": [
+@@ -554,6 +671,60 @@ class ProtoTailPlugin:
+         ).bool()
+         bank = self._components().prototypes
+         known_class_count = int(context["num_known_classes"])
++        v3_spec = context.get("v3_spec")
++
++        if v3_spec is not None and v3_spec.continuous_novel_proto_ema:
++            # Fix 1: continuous prototype EMA (ep 0..end, no ep 60 cutoff).
++            # Known rows [0..K-1] update strictly from original labeled samples.
++            # Novel rows [K..C-1] update strictly for pred >= K (NEVER overwrite known rows),
++            # driven by part_scores softmax (plus consensus novel store in E3).
++            base_mom = float(self.config.get("prototype_momentum", 0.99))
++            kn_mom = 0.90 if epoch < 10 else base_mom
++            if torch.any(labeled):
++                bank.update_known(parts[labeled], labels[labeled], kn_mom)
++
++            unlabeled = ~labeled
++            if not torch.any(unlabeled):
++                return
++            if v3_spec.cluster_pseudo_enabled:
++                eff_mask = torch.as_tensor(batch.labeled_mask, device=parts.device).bool()
++                cons_nov = unlabeled & eff_mask & (labels >= known_class_count)
++                if torch.any(cons_nov):
++                    conf_ones = torch.ones(
++                        int(cons_nov.sum().item()),
++                        device=parts.device,
++                        dtype=parts.dtype,
++                    )
++                    bank.update_novel(
++                        parts[cons_nov],
++                        labels[cons_nov],
++                        conf_ones,
++                        threshold=0.5,
++                        momentum=base_mom,
++                    )
++                # Remaining unlabeled samples still use part_scores novel-only EMA
++                rem_unlabeled = unlabeled & (~cons_nov)
++            else:
++                rem_unlabeled = unlabeled
++
++            if torch.any(rem_unlabeled):
++                temp = float(
++                    context.get("baseline_student_temp", self.config.get("temperature", 0.1))
++                )
++                part_scores_v0 = values["part_scores"][:batch_size].detach()
++                probs_p = (part_scores_v0[rem_unlabeled] / temp).softmax(dim=-1)
++                conf_p, pred_p = probs_p.max(dim=-1)
++                thr = float(v3_spec.novel_proto_ema_threshold)
++                nov_sel = (pred_p >= known_class_count) & (conf_p >= thr)
++                if torch.any(nov_sel):
++                    bank.update_novel(
++                        parts[rem_unlabeled][nov_sel],
++                        pred_p[nov_sel],
++                        conf_p[nov_sel],
++                        threshold=thr - 1e-6,
++                        momentum=base_mom,
++                    )
++            return
+ 
+         if schedule_spec is not None:
+             # Schedule-managed Prototype Known: active from epoch 0 with faster early EMA
+diff --git a/src/prototail_gcd/train.py b/src/prototail_gcd/train.py
+index 2e97422..aa7ad91 100644
+--- a/src/prototail_gcd/train.py
++++ b/src/prototail_gcd/train.py
+@@ -94,6 +94,8 @@ def evaluate(
+     audit_split: str = "",
+     run_diagnostic_kmeans: bool = True,
+     return_extras: dict[str, Any] | None = None,
++    eval_kmeans_restarts: int = 1,
++    eval_restart_n_init: int | None = None,
+ ) -> dict[str, float | None]:
+     if kmeans_backend == "faiss_gpu" and device.type == "cpu":
+         kmeans_backend = "sklearn_cpu" 
+@@ -162,6 +164,11 @@ def evaluate(
+                         diagnostic_batches.setdefault(name, []).append(
+                             _as_numpy(values)
+                         )
++                cls_b = output.branches.get("classification") or output.branches.get("student")
++                if cls_b is not None and cls_b.logits is not None:
++                    cur = diagnostic_batches.setdefault("global", [])
++                    if len(cur) == len(target_batches):
++                        cur.append(_as_numpy(cls_b.logits.argmax(dim=-1)))
+             target_batches.append(_as_numpy(targets))
+ 
+             if predictions.class_ids is not None:
+@@ -211,14 +218,50 @@ def evaluate(
+         accuracy_scale=accuracy_scale,
+         empty_group_value=empty_metric_value,
+     )
++    n_restarts = max(1, int(eval_kmeans_restarts))
++    restart_n_init = int(eval_restart_n_init) if eval_restart_n_init is not None else int(kmeans_n_init)
++    if prediction_kind == "features" and n_restarts > 1:
++        restart_metrics = [metrics]
++        for r_idx in range(1, n_restarts):
++            r_ids = fit_predict_kmeans(
++                features,
++                num_classes,
++                seed=int(random_state) + r_idx,
++                backend=kmeans_backend,
++                n_init=restart_n_init,
++                max_iter=kmeans_max_iter,
++            )
++            restart_metrics.append(
++                clustering_metrics(
++                    targets=targets,
++                    predictions=r_ids,
++                    known_class_count=known_class_count,
++                    class_counts=class_counts,
++                    accuracy_scale=accuracy_scale,
++                    empty_group_value=empty_metric_value,
++                )
++            )
++        metrics["km_multi_restarts"] = float(n_restarts)
++        for mk, out_k in (
++            ("all_acc", "all"),
++            ("known_acc", "old"),
++            ("novel_acc", "new"),
++            ("u_few", "u_few"),
++            ("k_few", "k_few"),
++        ):
++            vals = [float(rm[mk]) for rm in restart_metrics if rm.get(mk) is not None and float(rm[mk]) >= 0]
++            if vals:
++                metrics[f"km_multi_{out_k}_mean"] = round(float(np.mean(vals)), 2)
++                metrics[f"km_multi_{out_k}_std"] = round(float(np.std(vals)), 2)
+     if audit_split and prediction_kind == "features":
+         audit("eval_end", audit_split, features, predicted_ids, metrics)
+     if return_extras is not None:
+         return_extras["predicted_ids"] = predicted_ids
+-        if "global" in diagnostic_batches and "fused" in diagnostic_batches and part_argmax_batches:
++        if "global" in diagnostic_batches:
+             g_pred = np.concatenate(diagnostic_batches["global"])
+-            f_pred = np.concatenate(diagnostic_batches["fused"])
+-            p_pred = np.concatenate(part_argmax_batches)
++            has_part = ("fused" in diagnostic_batches) and bool(part_argmax_batches)
++            f_pred = np.concatenate(diagnostic_batches["fused"]) if has_part else g_pred
++            p_pred = np.concatenate(part_argmax_batches) if has_part else None
+             nov_m = targets >= known_class_count
+             kn_m = ~nov_m
+             nov_few_m = np.zeros_like(nov_m)
+@@ -228,12 +271,12 @@ def evaluate(
+                 nov_few_m = np.isin(targets, list(bks["u_few"]))
+             return_extras["leak_stats"] = {
+                 "nov_to_kn_global_pct": round(100.0 * float(np.mean(g_pred[nov_m] < known_class_count)), 2) if nov_m.any() else 0.0,
+-                "nov_to_kn_part_pct": round(100.0 * float(np.mean(p_pred[nov_m] < known_class_count)), 2) if nov_m.any() else 0.0,
+-                "nov_to_kn_fused_pct": round(100.0 * float(np.mean(f_pred[nov_m] < known_class_count)), 2) if nov_m.any() else 0.0,
++                "nov_to_kn_part_pct": round(100.0 * float(np.mean(p_pred[nov_m] < known_class_count)), 2) if (p_pred is not None and nov_m.any()) else -1.0,
++                "nov_to_kn_fused_pct": round(100.0 * float(np.mean(f_pred[nov_m] < known_class_count)), 2) if (has_part and nov_m.any()) else -1.0,
+                 "nov_few_to_kn_global_pct": round(100.0 * float(np.mean(g_pred[nov_few_m] < known_class_count)), 2) if nov_few_m.any() else 0.0,
+                 "kn_to_nov_global_pct": round(100.0 * float(np.mean(g_pred[kn_m] >= known_class_count)), 2) if kn_m.any() else 0.0,
+                 "active_nov_global": int(len(np.unique(g_pred[g_pred >= known_class_count]))),
+-                "active_nov_part": int(len(np.unique(p_pred[p_pred >= known_class_count]))),
++                "active_nov_part": int(len(np.unique(p_pred[p_pred >= known_class_count]))) if p_pred is not None else 0,
+             }
+     for name, batches in diagnostic_batches.items():
+         diagnostic_predictions = np.concatenate(batches)
+@@ -277,6 +320,32 @@ def evaluate(
+                 for metric_name, value in diagnostic_metrics.items()
+             }
+         )
++        if n_restarts > 1:
++            diag_restarts = [diagnostic_metrics]
++            for r_idx in range(1, n_restarts):
++                r_ids = fit_predict_kmeans(
++                    diagnostic_features,
++                    num_classes,
++                    seed=int(random_state) + r_idx,
++                    backend=kmeans_backend,
++                    n_init=restart_n_init,
++                    max_iter=kmeans_max_iter,
++                )
++                diag_restarts.append(
++                    clustering_metrics(
++                        targets=targets,
++                        predictions=r_ids,
++                        known_class_count=known_class_count,
++                        class_counts=class_counts,
++                        accuracy_scale=accuracy_scale,
++                        empty_group_value=empty_metric_value,
++                    )
++                )
++            for mk, out_k in (("all_acc", "all"), ("known_acc", "old"), ("novel_acc", "new"), ("u_few", "u_few")):
++                vals = [float(rm[mk]) for rm in diag_restarts if rm.get(mk) is not None and float(rm[mk]) >= 0]
++                if vals:
++                    metrics[f"{name}_km_multi_{out_k}_mean"] = round(float(np.mean(vals)), 2)
++                    metrics[f"{name}_km_multi_{out_k}_std"] = round(float(np.std(vals)), 2)
+     return metrics
+ 
+ 
+@@ -410,6 +479,36 @@ def main(allowed_baseline: str | None = None) -> None:
+         default=None,
+         help="Unified experiment schedule (s1_d2_proto..s6_joint_ot)",
+     )
++    parser.add_argument(
++        "--v3-mode",
++        type=str,
++        default=None,
++        help="V3 root-fix mode: e1_bacon | e1_proto | e2_part_fix | e3_part_cluster_pseudo",
++    )
++    parser.add_argument(
++        "--detach-part-backbone",
++        action="store_true",
++        default=False,
++        help="Detach patch_tokens before LatentPartModule so part loss does not perturb contrastive_backbone",
++    )
++    parser.add_argument(
++        "--eval-kmeans-restarts",
++        type=int,
++        default=None,
++        help="Number of KMeans seeds to average per eval (default: 5 in v3 modes, 1 otherwise)",
++    )
++    parser.add_argument(
++        "--consensus-restarts",
++        type=int,
++        default=None,
++        help="Override number of independent SS-KMeans restarts for E3 consensus pseudo-labeling",
++    )
++    parser.add_argument(
++        "--consensus-threshold",
++        type=float,
++        default=None,
++        help="Override per-sample consensus agreement threshold for E3 (default 0.8)",
++    )
+     arguments, _ = parser.parse_known_args()
+ 
+     config = load_experiment(arguments.config)
+@@ -440,6 +539,16 @@ def main(allowed_baseline: str | None = None) -> None:
+     if arguments.imb_ratio is not None and "protocol" in config.get("data", {}):
+         config["data"]["protocol"]["imbalance_ratio"] = arguments.imb_ratio
+ 
++    from prototail_gcd.v3_fixes import (
++        ClusterPseudoStore,
++        resolve_v3_mode,
++        run_consensus_cluster_pseudo_round,
++        ss_kmeans_init_prototypes,
++    )
++    v3_spec = resolve_v3_mode(getattr(arguments, "v3_mode", None))
++    if v3_spec is not None and getattr(arguments, "schedule", None):
++        raise ValueError("Cannot pass both --v3-mode and --schedule simultaneously")
++
+     use_parts = bool(arguments.use_parts)
+     ablate_capacity = bool(arguments.ablate_adaptive_capacity)
+     enable_pseudo = bool(arguments.enable_pseudo_labeling)
+@@ -448,7 +557,12 @@ def main(allowed_baseline: str | None = None) -> None:
+     method_config = config.get("method", {})
+     if not isinstance(method_config, dict):
+         raise ValueError("method configuration must be a mapping")
+-    if arguments.enable_prototail or use_parts:
++    if v3_spec is not None:
++        use_parts = bool(v3_spec.enable_prototail)
++        method_config["enabled"] = bool(v3_spec.enable_prototail)
++        enable_pseudo = False
++        enable_novel = False
++    elif arguments.enable_prototail or use_parts:
+         method_config["enabled"] = True
+     method_enabled = method_config.get("enabled", False)
+     if not isinstance(method_enabled, bool):
+@@ -456,9 +570,15 @@ def main(allowed_baseline: str | None = None) -> None:
+     method_settings = method_config.get("config", {})
+     if not isinstance(method_settings, dict):
+         raise ValueError("method.config must be a mapping")
++    if v3_spec is not None:
++        method_settings["fixed_capacity_gates"] = bool(v3_spec.fixed_capacity_gates)
++        method_settings["detach_part_backbone"] = bool(getattr(arguments, "detach_part_backbone", False))
++        if v3_spec.fixed_capacity_gates:
++            method_settings["capacity_regularization_weight"] = 0.0
++            method_settings["gate_regularization_weight"] = 0.0
+     if ablate_capacity:
+         method_settings["capacity_regularization_weight"] = 0.0
+-    elif use_parts and not ablate_capacity:
++    elif use_parts and not ablate_capacity and not (v3_spec is not None and v3_spec.fixed_capacity_gates):
+         if float(method_settings.get("capacity_regularization_weight", 0.0)) == 0.0:
+             method_settings["capacity_regularization_weight"] = 0.05
+     if enable_pseudo:
+@@ -612,11 +732,18 @@ def main(allowed_baseline: str | None = None) -> None:
+     context["kmeans_n_init"] = arguments.kmeans_n_init
+     context["kmeans_max_iter"] = arguments.kmeans_max_iter
+     context["known_frequency_mapping"] = arguments.known_frequency_mapping
++    if v3_spec is not None:
++        context["v3_spec"] = v3_spec
++        context["baseline_student_temp"] = float(baseline_config.get("student_temp", 0.1))
++        context["baseline_supervised_weight"] = float(baseline_config.get("supervised_weight", 0.35))
++        context["baseline_distribution_loss_weight"] = float(baseline_config.get("distribution_loss_weight", 1.0))
++        context["baseline_distribution_power"] = float(baseline_config.get("distribution_power", 1.1))
+     # Auto-enable gate warm-start for tail-aware configurations (Prototype_Tailaware, Full)
+-    is_tailaware = method_enabled and not ablate_capacity
++    is_tailaware = method_enabled and not ablate_capacity and not (v3_spec is not None and v3_spec.fixed_capacity_gates)
+     auto_warm_start = is_tailaware and not getattr(arguments, "no_gate_warm_start", False)
+     context["gate_warm_start_from_support"] = bool(
+-        arguments.gate_warm_start_from_support or auto_warm_start
++        (arguments.gate_warm_start_from_support or auto_warm_start)
++        and not (v3_spec is not None and v3_spec.fixed_capacity_gates)
+     )
+     if arguments.eval_feature_mode is not None:
+         method_settings["eval_feature_mode"] = arguments.eval_feature_mode
+@@ -653,6 +780,7 @@ def main(allowed_baseline: str | None = None) -> None:
+             arguments.use_momentum_teacher is None
+             and bool(
+                 baseline_config.get("use_momentum_teacher", False)
++                or (v3_spec is not None and teacher_default)
+                 or (detected_config.startswith("Full") and teacher_default)
+             )
+         )
+@@ -703,8 +831,36 @@ def main(allowed_baseline: str | None = None) -> None:
+     )
+     schedule_spec = resolve_schedule(getattr(arguments, "schedule", None))
+     ot_assigner = None
++    cluster_store = None
+     selector_end_epoch = int(arguments.selector_end_epoch) if arguments.selector_end_epoch is not None else 120
+-    if schedule_spec is not None:
++    if v3_spec is not None:
++        selector = None
++        cons_restarts = (
++            int(arguments.consensus_restarts)
++            if arguments.consensus_restarts is not None
++            else int(v3_spec.consensus_restarts)
++        )
++        cons_threshold = (
++            float(arguments.consensus_threshold)
++            if arguments.consensus_threshold is not None
++            else float(v3_spec.consensus_threshold)
++        )
++        if v3_spec.cluster_pseudo_enabled:
++            cluster_store = ClusterPseudoStore(dataset.num_classes, known_class_count_teacher)
++            context["promotion_store"] = cluster_store
++        print("=" * 68)
++        print(f"[V3 MODE ACTIVE] {v3_spec.name}: {v3_spec.description}")
++        print(
++            f"  parts={v3_spec.enable_prototail} | part_unlab_distill={v3_spec.use_part_unlabeled_distill} | "
++            f"ss_kmeans_init={v3_spec.ss_kmeans_init_epoch} refresh={v3_spec.ss_kmeans_refresh_epoch} | "
++            f"fixed_gates={v3_spec.fixed_capacity_gates} | detach_bb={bool(getattr(arguments, 'detach_part_backbone', False))}"
++        )
++        print(
++            f"  cluster_pseudo={v3_spec.cluster_pseudo_enabled} epochs={tuple(e + 1 for e in v3_spec.cluster_pseudo_epochs)} "
++            f"(R={cons_restarts}, thr={cons_threshold:.2f}) | inline_pseudo={v3_spec.inline_pseudo_mode}"
++        )
++        print("=" * 68, flush=True)
++    elif schedule_spec is not None:
+         context["schedule_spec"] = schedule_spec
+         print("=" * 68)
+         print(f"[SCHEDULE ACTIVE] {schedule_spec.name}: {schedule_spec.description}")
+@@ -794,11 +950,15 @@ def main(allowed_baseline: str | None = None) -> None:
+     empty_metric_val = -1.0
+     use_fp16_flag = bool(arguments.fp16 and device.type == "cuda")
+     schedule_auditor = None
+-    if method is not None and "distribution" in dataset.evaluation_loaders:
++    if (method is not None or v3_spec is not None) and "distribution" in dataset.evaluation_loaders:
+         schedule_auditor = ScheduleAuditor(
+             output_dir=output_directory,
+             experiment_name=experiment_name,
+-            schedule_name=schedule_spec.name if schedule_spec is not None else "legacy",
++            schedule_name=(
++                v3_spec.name
++                if v3_spec is not None
++                else (schedule_spec.name if schedule_spec is not None else "legacy")
++            ),
+             dataset=dataset,
+             model=model,
+             n_known=known_class_count,
+@@ -806,12 +966,93 @@ def main(allowed_baseline: str | None = None) -> None:
+         )
+         engine.context["schedule_auditor"] = schedule_auditor
+ 
++    eval_kmeans_restarts = (
++        int(arguments.eval_kmeans_restarts)
++        if getattr(arguments, "eval_kmeans_restarts", None) is not None
++        else (int(v3_spec.eval_kmeans_restarts) if v3_spec is not None else 1)
++    )
++    v3_ref_novel_centroids: torch.Tensor | None = None
++    v3_consensus_history: list[dict[str, Any]] = []
++
+     audit("setup", output_directory, experiment_name, dataset, model, config, arguments, optimizers, teacher)
+     with metrics_path.open("w", encoding="utf-8") as metrics_file:
+         for epoch in range(epoch_count):
+             audit("begin", epoch)
+             t_sel = 0.0
+             dist_loader = dataset.evaluation_loaders.get("distribution")
++            if v3_spec is not None and method is not None and dist_loader is not None:
++                if v3_spec.ss_kmeans_init_epoch is not None and epoch == int(v3_spec.ss_kmeans_init_epoch):
++                    t0_s = time.monotonic()
++                    v3_ref_novel_centroids = ss_kmeans_init_prototypes(
++                        model,
++                        baseline,
++                        method,
++                        dist_loader,
++                        device,
++                        n_known=known_class_count,
++                        n_classes=dataset.num_classes,
++                        seed=seed,
++                        sync_head_novel=v3_spec.sync_head_novel_on_init,
++                        align_to_head=False,
++                        teacher=teacher,
++                        tag=f"ep{epoch + 1}_init",
++                    )
++                    t_sel += time.monotonic() - t0_s
++                elif v3_spec.ss_kmeans_refresh_epoch is not None and epoch == int(v3_spec.ss_kmeans_refresh_epoch):
++                    t0_s = time.monotonic()
++                    v3_ref_novel_centroids = ss_kmeans_init_prototypes(
++                        model,
++                        baseline,
++                        method,
++                        dist_loader,
++                        device,
++                        n_known=known_class_count,
++                        n_classes=dataset.num_classes,
++                        seed=seed + epoch + 1,
++                        sync_head_novel=False,
++                        align_to_head=True,
++                        ref_novel_centroids=v3_ref_novel_centroids,
++                        teacher=None,
++                        tag=f"ep{epoch + 1}_refresh",
++                    )
++                    t_sel += time.monotonic() - t0_s
++                if (
++                    v3_spec.cluster_pseudo_enabled
++                    and cluster_store is not None
++                    and epoch in v3_spec.cluster_pseudo_epochs
++                ):
++                    t0_s = time.monotonic()
++                    cons_restarts = (
++                        int(arguments.consensus_restarts)
++                        if arguments.consensus_restarts is not None
++                        else int(v3_spec.consensus_restarts)
++                    )
++                    cons_threshold = (
++                        float(arguments.consensus_threshold)
++                        if arguments.consensus_threshold is not None
++                        else float(v3_spec.consensus_threshold)
++                    )
++                    v3_ref_novel_centroids, cons_summary = run_consensus_cluster_pseudo_round(
++                        model,
++                        baseline,
++                        method,
++                        dist_loader,
++                        device,
++                        cluster_store,
++                        n_known=known_class_count,
++                        n_classes=dataset.num_classes,
++                        epoch_display=epoch + 1,
++                        seed=seed,
++                        n_restarts=cons_restarts,
++                        consensus_threshold=cons_threshold,
++                        ref_novel_centroids=v3_ref_novel_centroids,
++                        train_truth=schedule_auditor.train_truth if schedule_auditor is not None else None,
++                        buckets=schedule_auditor.buckets if schedule_auditor is not None else None,
++                    )
++                    v3_consensus_history.append(cons_summary)
++                    if schedule_auditor is not None:
++                        schedule_auditor._emit("audit_consensus", epoch + 1, cons_summary)
++                    t_sel += time.monotonic() - t0_s
+             if schedule_spec is not None and method is not None and dist_loader is not None:
+                 if epoch == 0 and schedule_spec.proto_known_init_ep0:
+                     init_known_prototypes(model, baseline, method, dist_loader, device, known_class_count, tag="ep1_init")
+@@ -867,6 +1108,10 @@ def main(allowed_baseline: str | None = None) -> None:
+                 t0_ev = time.monotonic()
+                 unl_extras: dict[str, Any] = {}
+                 test_extras: dict[str, Any] = {}
++                is_milestone = is_last_epoch or ((epoch + 1) == 50)
++                unl_restarts = eval_kmeans_restarts if (eval_kmeans_restarts > 1 and is_milestone) else 1
++                test_restarts = eval_kmeans_restarts
++                restart_n_init = arguments.kmeans_n_init if is_milestone else min(2, arguments.kmeans_n_init)
+                 record["unlabeled_train"] = evaluate(
+                     model,
+                     dataset.evaluation_loaders["unlabeled_train"],
+@@ -886,6 +1131,8 @@ def main(allowed_baseline: str | None = None) -> None:
+                     audit_split="unlabeled",
+                     run_diagnostic_kmeans=False,
+                     return_extras=unl_extras,
++                    eval_kmeans_restarts=unl_restarts,
++                    eval_restart_n_init=restart_n_init,
+                 )
+                 record["test"] = evaluate(
+                     model,
+@@ -906,6 +1153,8 @@ def main(allowed_baseline: str | None = None) -> None:
+                     audit_split="test",
+                     run_diagnostic_kmeans=True,
+                     return_extras=test_extras,
++                    eval_kmeans_restarts=test_restarts,
++                    eval_restart_n_init=restart_n_init,
+                 )
+                 t_eval = time.monotonic() - t0_ev
+                 if schedule_auditor is not None:
+@@ -916,6 +1165,27 @@ def main(allowed_baseline: str | None = None) -> None:
+                         unl_preds=unl_extras.get("predicted_ids"),
+                         leak_stats=test_extras.get("leak_stats"),
+                     )
++                    if test_restarts > 1 and "km_multi_all_mean" in record["test"]:
++                        tm = record["test"]
++                        g_part = ""
++                        if "global_kmeans_km_multi_all_mean" in tm:
++                            d_all = float(tm["km_multi_all_mean"]) - float(tm["global_kmeans_km_multi_all_mean"])
++                            d_new = float(tm["km_multi_new_mean"]) - float(tm["global_kmeans_km_multi_new_mean"])
++                            g_part = (
++                                f" | GlobalKM-{test_restarts}={tm['global_kmeans_km_multi_all_mean']:.2f}±{tm['global_kmeans_km_multi_all_std']:.2f} "
++                                f"(New={tm['global_kmeans_km_multi_new_mean']:.2f}) | Δ(C-G)={d_all:+.2f} All / {d_new:+.2f} New"
++                            )
++                        u_part = ""
++                        if unl_restarts > 1 and "km_multi_all_mean" in record["unlabeled_train"]:
++                            um = record["unlabeled_train"]
++                            u_part = f" | UnlKM-{unl_restarts}={um['km_multi_all_mean']:.2f}±{um['km_multi_all_std']:.2f} (O={um['km_multi_old_mean']:.2f}/N={um['km_multi_new_mean']:.2f})"
++                        print(
++                            f"[EVAL KMEANS-{test_restarts}] ep={epoch + 1:3d} | "
++                            f"Test All={tm['km_multi_all_mean']:.2f}±{tm['km_multi_all_std']:.2f} "
++                            f"Old={tm['km_multi_old_mean']:.2f} New={tm['km_multi_new_mean']:.2f}±{tm['km_multi_new_std']:.2f} "
++                            f"uFew={tm.get('km_multi_u_few_mean', 0.0):.2f}{g_part}{u_part}",
++                            flush=True,
++                        )
+                     schedule_auditor.log_timing(epoch + 1, t_train, t_sel, t_eval)
+             serialized_record = json.dumps(record, sort_keys=True, allow_nan=False)
+             print(serialized_record, flush=True)
+@@ -1049,6 +1319,9 @@ def main(allowed_baseline: str | None = None) -> None:
+     }
+     if schedule_auditor is not None:
+         summary_data["schedule_audit"] = schedule_auditor.build_summary_extra()
++    if v3_spec is not None:
++        summary_data["v3_mode"] = v3_spec.name
++        summary_data["v3_consensus_history"] = v3_consensus_history
+     with summary_path.open("w", encoding="utf-8") as stream:
+         json.dump(summary_data, stream, indent=2, sort_keys=True)
+ 
+diff --git a/src/prototail_gcd/v3_fixes.py b/src/prototail_gcd/v3_fixes.py
+new file mode 100644
+index 0000000..782ddbf
+--- /dev/null
++++ b/src/prototail_gcd/v3_fixes.py
+@@ -0,0 +1,789 @@
++"""V3 root fixes for ProtoTail (prototail_nguyen_v3_part_fix).
++
++Implements:
++- V3 experiment modes:
++    * e1_bacon:                BaCon + GlobalEMATeacher (pure baseline, no parts)
++    * e1_proto:                Current Proto+Tail + GlobalEMATeacher (honest E1 check)
++    * e2_part_fix:             Proto+Tail + Teacher + Fix 1 (part unlabeled self-distill,
++                               SS-KMeans init + head novel sync, continuous novel-only EMA)
++                               + Fix 4 (fixed support-derived Matryoshka slot gates, no D1)
++    * e3_part_cluster_pseudo:  E2 + Fix 2 (per-sample multi-restart SS-KMeans consensus
++                               novel pseudo-labeling, Hungarian ID-aligned across rounds,
++                               inline head-argmax pseudo-CE disabled, no D1)
++- GPU/PyTorch Semi-Supervised Spherical K-Means (zero novel GT leakage)
++- Refreshable ClusterPseudoStore compatible with TrainingEngine
++- Low-variance multi-restart K-Means evaluation helper
++"""
++
++from __future__ import annotations
++
++from dataclasses import dataclass
++from typing import Any
++
++import numpy as np
++from scipy.optimize import linear_sum_assignment
++import torch
++import torch.nn.functional as F
++
++from prototail_gcd.schedules import _shot_buckets, _unpack_dist_batch
++
++
++@dataclass(frozen=True)
++class V3Spec:
++    name: str
++    short_id: str
++    description: str
++    enable_prototail: bool
++    use_part_unlabeled_distill: bool
++    ss_kmeans_init_epoch: int | None
++    ss_kmeans_refresh_epoch: int | None
++    sync_head_novel_on_init: bool
++    continuous_novel_proto_ema: bool
++    novel_proto_ema_threshold: float
++    fixed_capacity_gates: bool
++    inline_pseudo_mode: str  # "legacy" | "off"
++    cluster_pseudo_enabled: bool
++    cluster_pseudo_epochs: tuple[int, ...]  # 0-indexed epochs
++    consensus_restarts: int
++    consensus_threshold: float
++    eval_kmeans_restarts: int
++
++
++V3_MODES: dict[str, V3Spec] = {
++    "e1_bacon": V3Spec(
++        name="e1_bacon",
++        short_id="e1-bacon",
++        description="E1a: Pure BaCon + GlobalEMATeacher (no ProtoTail parts, no pseudo)",
++        enable_prototail=False,
++        use_part_unlabeled_distill=False,
++        ss_kmeans_init_epoch=None,
++        ss_kmeans_refresh_epoch=None,
++        sync_head_novel_on_init=False,
++        continuous_novel_proto_ema=False,
++        novel_proto_ema_threshold=0.7,
++        fixed_capacity_gates=False,
++        inline_pseudo_mode="off",
++        cluster_pseudo_enabled=False,
++        cluster_pseudo_epochs=(),
++        consensus_restarts=10,
++        consensus_threshold=0.8,
++        eval_kmeans_restarts=5,
++    ),
++    "e1_proto": V3Spec(
++        name="e1_proto",
++        short_id="e1-proto",
++        description="E1b: Current Proto+Tail + GlobalEMATeacher (baseline part branch, no pseudo)",
++        enable_prototail=True,
++        use_part_unlabeled_distill=False,
++        ss_kmeans_init_epoch=None,
++        ss_kmeans_refresh_epoch=None,
++        sync_head_novel_on_init=False,
++        continuous_novel_proto_ema=False,
++        novel_proto_ema_threshold=0.7,
++        fixed_capacity_gates=False,
++        inline_pseudo_mode="off",
++        cluster_pseudo_enabled=False,
++        cluster_pseudo_epochs=(),
++        consensus_restarts=10,
++        consensus_threshold=0.8,
++        eval_kmeans_restarts=5,
++    ),
++    "e2_part_fix": V3Spec(
++        name="e2_part_fix",
++        short_id="e2-part",
++        description="E2: Proto+Tail + Teacher + Fix 1 (2-view part self-distill + SS-KMeans init + novel-only EMA) + Fix 4 (fixed capacity gates)",
++        enable_prototail=True,
++        use_part_unlabeled_distill=True,
++        ss_kmeans_init_epoch=0,
++        ss_kmeans_refresh_epoch=10,
++        sync_head_novel_on_init=True,
++        continuous_novel_proto_ema=True,
++        novel_proto_ema_threshold=0.5,
++        fixed_capacity_gates=True,
++        inline_pseudo_mode="off",
++        cluster_pseudo_enabled=False,
++        cluster_pseudo_epochs=(),
++        consensus_restarts=10,
++        consensus_threshold=0.8,
++        eval_kmeans_restarts=5,
++    ),
++    "e3_part_cluster_pseudo": V3Spec(
++        name="e3_part_cluster_pseudo",
++        short_id="e3-pseudo",
++        description="E3: E2 + Fix 2 (per-sample SS-KMeans multi-restart consensus novel pseudo-labels, no D1, no inline head-argmax)",
++        enable_prototail=True,
++        use_part_unlabeled_distill=True,
++        ss_kmeans_init_epoch=0,
++        ss_kmeans_refresh_epoch=None,
++        sync_head_novel_on_init=True,
++        continuous_novel_proto_ema=True,
++        novel_proto_ema_threshold=0.5,
++        fixed_capacity_gates=True,
++        inline_pseudo_mode="off",
++        cluster_pseudo_enabled=True,
++        cluster_pseudo_epochs=(9, 19, 29, 39, 49, 59),  # display ep 10, 20, 30, 40, 50, 60
++        consensus_restarts=10,
++        consensus_threshold=0.8,
++        eval_kmeans_restarts=5,
++    ),
++}
++
++V3_ALIASES: dict[str, str] = {
++    "none": "none",
++    "e1_bacon": "e1_bacon",
++    "e1-bacon": "e1_bacon",
++    "e1a": "e1_bacon",
++    "bacon": "e1_bacon",
++    "e1_proto": "e1_proto",
++    "e1-proto": "e1_proto",
++    "e1b": "e1_proto",
++    "e2": "e2_part_fix",
++    "e2_part_fix": "e2_part_fix",
++    "e2-part-fix": "e2_part_fix",
++    "e2-part": "e2_part_fix",
++    "e3": "e3_part_cluster_pseudo",
++    "e3_part_cluster_pseudo": "e3_part_cluster_pseudo",
++    "e3-part-cluster-pseudo": "e3_part_cluster_pseudo",
++    "e3-pseudo": "e3_part_cluster_pseudo",
++}
++
++
++def resolve_v3_mode(name: str | None) -> V3Spec | None:
++    if not name:
++        return None
++    key = V3_ALIASES.get(name.strip().lower())
++    if key is None:
++        raise ValueError(f"Unknown --v3-mode {name!r}. Valid: {sorted(V3_MODES)}")
++    if key == "none":
++        return None
++    return V3_MODES[key]
++
++
++class ClusterPseudoStore:
++    """Refreshable pseudo-label store compatible with TrainingEngine's PromotionStore API.
++
++    Unlike PromotionStore (which permanently locks early labels), ClusterPseudoStore
++    replaces its table each round after Hungarian-aligning novel cluster IDs to persistent
++    reference centroids, so early-epoch errors are corrected while class IDs stay stable.
++    """
++
++    def __init__(self, num_classes: int, num_known_classes: int) -> None:
++        self.num_classes = int(num_classes)
++        self.num_known_classes = int(num_known_classes)
++        self._table: dict[int, int] = {}
++
++    def __len__(self) -> int:
++        return len(self._table)
++
++    def lookup(self, sample_ids: Any) -> dict[int, int]:
++        out: dict[int, int] = {}
++        for sid in sample_ids:
++            key = int(sid)
++            if key in self._table:
++                out[key] = self._table[key]
++        return out
++
++    def export_state(self) -> dict[int, int]:
++        return dict(self._table)
++
++    def replace_all(self, pairs: list[tuple[int, int]]) -> int:
++        new_table: dict[int, int] = {}
++        for sid, cls in pairs:
++            c = int(cls)
++            if not (self.num_known_classes <= c < self.num_classes):
++                raise ValueError(
++                    f"ClusterPseudoStore only accepts novel class IDs in "
++                    f"[{self.num_known_classes}, {self.num_classes}), got {c}"
++                )
++            new_table[int(sid)] = c
++        self._table = new_table
++        return len(self._table)
++
++
++@torch.no_grad()
++def _ss_kmeans_single_restart(
++    features: torch.Tensor,
++    known_targets: torch.Tensor,
++    labeled_mask: torch.Tensor,
++    *,
++    n_known: int,
++    n_classes: int,
++    seed: int,
++    max_iter: int = 50,
++    tol: float = 1e-4,
++) -> tuple[torch.Tensor, torch.Tensor, float]:
++    """Run one independent restart (n_init=1) of Semi-Supervised Spherical K-Means.
++
++    - Known centroids [0..n_known-1] are initialized from labeled samples and
++      labeled samples stay hard-pinned to their GT known class at every iteration.
++    - Novel centroids [n_known..n_classes-1] are seeded by k-means++ on unlabeled
++      features conditioned on the known centroids (pushing seeds away from known modes).
++    - Zero unlabeled ground truth is ever accessed.
++    """
++    device = features.device
++    feats = F.normalize(features.float(), dim=-1)
++    n, d = feats.shape
++    n_novel = n_classes - n_known
++    if n_novel <= 0:
++        raise ValueError("SS-KMeans requires at least 1 novel class")
++
++    gen = torch.Generator(device="cpu")
++    gen.manual_seed(int(seed))
++
++    centroids = torch.zeros((n_classes, d), dtype=torch.float32, device=device)
++    known_valid = torch.zeros(n_known, dtype=torch.bool, device=device)
++    for c in range(n_known):
++        m = labeled_mask & (known_targets == c)
++        if torch.any(m):
++            centroids[c] = F.normalize(feats[m].mean(dim=0, keepdim=True), dim=-1).squeeze(0)
++            known_valid[c] = True
++
++    unlabeled_idx = torch.nonzero(~labeled_mask, as_tuple=False).flatten()
++    if unlabeled_idx.numel() < n_novel:
++        raise ValueError(
++            f"Need at least {n_novel} unlabeled samples for SS-KMeans, got {unlabeled_idx.numel()}"
++        )
++    u_feats = feats[unlabeled_idx]
++
++    # Seed any missing known class (defensive) from random unlabeled point
++    for c in range(n_known):
++        if not known_valid[c]:
++            pick = int(torch.randint(0, u_feats.shape[0], (1,), generator=gen).item())
++            centroids[c] = u_feats[pick]
++
++    # k-means++ seeding for novel centroids on unlabeled pool conditioned on known centroids
++    # Cosine distance proxy: d^2 = 2 * (1 - cos_sim), clamped >= 0
++    best_sim = (u_feats @ centroids[:n_known].T).max(dim=1).values
++    min_dist_sq = (2.0 * (1.0 - best_sim)).clamp_min(0.0)
++    chosen_u: set[int] = set()
++    for offset in range(n_novel):
++        probs_cpu = min_dist_sq.detach().cpu().double()
++        total_p = float(probs_cpu.sum().item())
++        if total_p <= 1e-12 or not np.isfinite(total_p):
++            idx_u = int(torch.randint(0, u_feats.shape[0], (1,), generator=gen).item())
++        else:
++            probs_cpu = probs_cpu / total_p
++            idx_u = int(torch.multinomial(probs_cpu, 1, generator=gen).item())
++        if idx_u in chosen_u:
++            # Fallback to argmax distance point not yet chosen
++            order = torch.argsort(min_dist_sq, descending=True).tolist()
++            for cand in order:
++                if cand not in chosen_u:
++                    idx_u = cand
++                    break
++        chosen_u.add(idx_u)
++        c_vec = u_feats[idx_u]
++        centroids[n_known + offset] = c_vec
++        sim_new = u_feats @ c_vec
++        dist_new = (2.0 * (1.0 - sim_new)).clamp_min(0.0)
++        min_dist_sq = torch.minimum(min_dist_sq, dist_new)
++
++    assignments = torch.empty(n, dtype=torch.long, device=device)
++    assignments[labeled_mask] = known_targets[labeled_mask]
++
++    prev_centroids = centroids.clone()
++    for _ in range(max_iter):
++        # Assign unlabeled points to nearest of ALL C centroids; labeled stay pinned
++        u_sims = u_feats @ centroids.T
++        u_assign = u_sims.argmax(dim=1)
++        assignments[unlabeled_idx] = u_assign
++
++        # Vectorized centroid recomputation via index_add_
++        new_sums = torch.zeros_like(centroids)
++        new_sums.index_add_(0, assignments, feats)
++        counts = torch.bincount(assignments, minlength=n_classes)
++
++        # Re-seed any empty novel cluster to worst-covered unlabeled point
++        empty_novel = torch.nonzero(counts[n_known:] == 0, as_tuple=False).flatten() + n_known
++        if empty_novel.numel() > 0:
++            cur_max_sim = u_sims.max(dim=1).values
++            worst_order = torch.argsort(cur_max_sim, descending=False)
++            for k_i, c_empty in enumerate(empty_novel.tolist()):
++                pick_u = worst_order[min(k_i, worst_order.numel() - 1)]
++                new_sums[c_empty] = u_feats[pick_u]
++                counts[c_empty] = 1
++
++        nonzero = counts > 0
++        updated = centroids.clone()
++        updated[nonzero] = F.normalize(new_sums[nonzero], dim=-1)
++        shift = float((updated - prev_centroids).norm(dim=-1).max().item())
++        centroids = updated
++        prev_centroids = updated.clone()
++        if shift < tol:
++            break
++
++    # Final assignment and spherical inertia (sum of 1 - cos_sim)
++    u_sims = u_feats @ centroids.T
++    u_max, u_assign = u_sims.max(dim=1)
++    assignments[unlabeled_idx] = u_assign
++    l_sims = (feats[labeled_mask] * centroids[assignments[labeled_mask]]).sum(dim=-1)
++    inertia = float((1.0 - u_max).sum().item() + (1.0 - l_sims).sum().item())
++    return assignments, centroids, inertia
++
++
++@torch.no_grad()
++def run_ss_kmeans(
++    features: torch.Tensor,
++    known_targets: torch.Tensor,
++    labeled_mask: torch.Tensor,
++    *,
++    n_known: int,
++    n_classes: int,
++    seed: int = 0,
++    n_init: int = 5,
++    max_iter: int = 50,
++) -> tuple[torch.Tensor, torch.Tensor]:
++    """Run n_init restarts of SS-KMeans and return the lowest-inertia (assignments, centroids)."""
++    best_assign = None
++    best_centroids = None
++    best_inertia = float("inf")
++    for r in range(max(1, int(n_init))):
++        assign, cents, inertia = _ss_kmeans_single_restart(
++            features,
++            known_targets,
++            labeled_mask,
++            n_known=n_known,
++            n_classes=n_classes,
++            seed=seed + r * 997,
++            max_iter=max_iter,
++        )
++        if inertia < best_inertia:
++            best_inertia = inertia
++            best_assign = assign
++            best_centroids = cents
++    assert best_assign is not None and best_centroids is not None
++    return best_assign, best_centroids
++
++
++def _hungarian_novel_perm_from_cooccurrence(
++    cluster_assign: np.ndarray,
++    ref_assign: np.ndarray,
++    n_known: int,
++    n_classes: int,
++) -> np.ndarray:
++    """Return permutation `perm` of length n_novel where old_novel_offset `i` maps to `perm[i]`."""
++    n_novel = n_classes - n_known
++    mask = (cluster_assign >= n_known) & (ref_assign >= n_known)
++    cooc = np.zeros((n_novel, n_novel), dtype=np.int64)
++    if np.any(mask):
++        np.add.at(cooc, (cluster_assign[mask] - n_known, ref_assign[mask] - n_known), 1)
++    rows, cols = linear_sum_assignment(-cooc)
++    perm = np.arange(n_novel, dtype=np.int64)
++    perm[rows] = cols
++    return perm
++
++
++def _hungarian_novel_perm_from_centroids(
++    new_novel_centroids: torch.Tensor,
++    ref_novel_centroids: torch.Tensor,
++) -> np.ndarray:
++    """Match new_novel_centroids [N_nov, D] to ref_novel_centroids [N_nov, D] via cosine similarity."""
++    sim = (
++        F.normalize(new_novel_centroids.float(), dim=-1)
++        @ F.normalize(ref_novel_centroids.float(), dim=-1).T
++    ).detach().cpu().numpy()
++    rows, cols = linear_sum_assignment(-sim)
++    perm = np.arange(sim.shape[0], dtype=np.int64)
++    perm[rows] = cols
++    return perm
++
++
++def _apply_novel_permutation(
++    assignments: torch.Tensor,
++    centroids: torch.Tensor,
++    perm: np.ndarray,
++    n_known: int,
++) -> tuple[torch.Tensor, torch.Tensor]:
++    """Remap novel cluster ID `n_known + i` -> `n_known + perm[i]`."""
++    n_classes = centroids.shape[0]
++    full_map = torch.arange(n_classes, dtype=torch.long, device=assignments.device)
++    full_map[n_known:] = torch.as_tensor(perm, dtype=torch.long, device=assignments.device) + n_known
++    remapped_assign = full_map[assignments]
++
++    remapped_centroids = centroids.clone()
++    for old_off, new_off in enumerate(perm.tolist()):
++        remapped_centroids[n_known + new_off] = centroids[n_known + old_off]
++    return remapped_assign, remapped_centroids
++
++
++@torch.no_grad()
++def _collect_distribution_features(
++    model: Any,
++    adapter: Any,
++    method: Any,
++    loader: Any,
++    device: torch.device,
++) -> dict[str, Any]:
++    """Collect (cl_feats, ce_feats, parts, logits, targets, labeled, sample_ids) with zero unlabeled GT."""
++    was_training = model.training
++    model.eval()
++    cl_list: list[torch.Tensor] = []
++    ce_list: list[torch.Tensor] = []
++    part_list: list[torch.Tensor] = []
++    logit_list: list[torch.Tensor] = []
++    target_list: list[np.ndarray] = []
++    labeled_list: list[np.ndarray] = []
++    sid_list: list[np.ndarray] = []
++    try:
++        for batch in loader:
++            images, targets, labeled, sids = _unpack_dist_batch(batch)
++            out = adapter.forward_eval(model, images.to(device, non_blocking=True))
++            if method is not None:
++                out = method.augment_output(out)
++                parts = out.auxiliary["prototail"]["parts"].float().cpu()
++                part_list.append(parts)
++            cls_b = out.branches.get("classification", out.branches.get("student"))
++            feat_b = out.branches.get("contrastive", cls_b)
++            cl_list.append(F.normalize(feat_b.global_features.float(), dim=-1).cpu())
++            ce_list.append(F.normalize(cls_b.global_features.float(), dim=-1).cpu())
++            logit_list.append(cls_b.logits.float().cpu())
++            target_list.append(targets)
++            labeled_list.append(labeled)
++            sid_list.append(sids)
++    finally:
++        model.train(was_training)
++
++    return {
++        "cl_feats": torch.cat(cl_list, dim=0),
++        "ce_feats": torch.cat(ce_list, dim=0),
++        "parts": torch.cat(part_list, dim=0) if part_list else None,
++        "logits": torch.cat(logit_list, dim=0),
++        "targets": np.concatenate(target_list).astype(np.int64),
++        "labeled": np.concatenate(labeled_list).astype(bool),
++        "sample_ids": np.concatenate(sid_list).astype(np.int64),
++    }
++
++
++@torch.no_grad()
++def _sync_classification_head_novel_rows(
++    model: Any,
++    ce_feats: torch.Tensor,
++    assignments: torch.Tensor,
++    labeled_mask: torch.Tensor,
++    n_known: int,
++    n_classes: int,
++    teacher: Any | None = None,
++) -> int:
++    """Initialize novel rows [n_known..n_classes-1] of classification_head from ce_features cluster means.
++
++    Handles nn.utils.weight_norm properly by writing to weight_v + resetting weight_g=1
++    and syncing teacher.head immediately so student & teacher start aligned.
++    """
++    head = getattr(model, "classification_head", None)
++    if head is None:
++        return 0
++    last_layer = getattr(head, "last_layer", None)
++    if last_layer is None:
++        return 0
++    target_param = getattr(last_layer, "weight_v", None)
++    if target_param is None:
++        target_param = last_layer.weight
++    dev = target_param.device
++    dtype = target_param.dtype
++    unlabeled = ~labeled_mask
++    synced = 0
++    for c in range(n_known, n_classes):
++        m = unlabeled & (assignments == c)
++        if torch.any(m):
++            centroid = F.normalize(ce_feats[m].mean(dim=0, keepdim=True), dim=-1).squeeze(0)
++            target_param.data[c].copy_(centroid.to(device=dev, dtype=dtype))
++            if hasattr(last_layer, "weight_g"):
++                last_layer.weight_g.data[c].fill_(1.0)
++            synced += 1
++    # Force weight_norm recomputation if weight_v exists
++    if hasattr(last_layer, "weight_v") and hasattr(last_layer, "weight_g"):
++        with torch.no_grad():
++            dummy = torch.zeros((1, target_param.shape[1]), device=dev, dtype=dtype)
++            _ = head(dummy)
++    if teacher is not None and hasattr(teacher, "head"):
++        teacher.head.load_state_dict(head.state_dict())
++    return synced
++
++
++@torch.no_grad()
++def ss_kmeans_init_prototypes(
++    model: Any,
++    adapter: Any,
++    method: Any,
++    loader: Any,
++    device: torch.device,
++    *,
++    n_known: int,
++    n_classes: int,
++    seed: int = 0,
++    sync_head_novel: bool = False,
++    align_to_head: bool = False,
++    ref_novel_centroids: torch.Tensor | None = None,
++    teacher: Any | None = None,
++    tag: str = "ep1_ss_kmeans_init",
++) -> torch.Tensor:
++    """Initialize/refresh ALL prototype rows [0..n_classes-1] using SS-KMeans on global features.
++
++    - Known rows [0..n_known-1]: mean part embeddings of originally labeled samples.
++    - Novel rows [n_known..n_classes-1]: mean part embeddings of SS-KMeans novel clusters.
++    - When `sync_head_novel=True` (ep 0): initializes classification_head novel rows from
++      mean ce_features of each novel cluster and syncs teacher.head.
++    - When `align_to_head=True` (ep 10 refresh): aligns novel clusters to classification_head
++      novel columns via Hungarian on co-occurrence (or ref_novel_centroids if provided).
++    - Returns persistent novel cl-centroids [n_novel, D] for cross-round alignment.
++    """
++    snap = _collect_distribution_features(model, adapter, method, loader, device)
++    cl_feats = snap["cl_feats"].to(device)
++    ce_feats = snap["ce_feats"].to(device)
++    parts = snap["parts"].to(device)
++    targets = torch.as_tensor(snap["targets"], dtype=torch.long, device=device)
++    labeled = torch.as_tensor(snap["labeled"], dtype=torch.bool, device=device)
++    unlabeled = ~labeled
++
++    assignments, centroids = run_ss_kmeans(
++        cl_feats,
++        targets,
++        labeled,
++        n_known=n_known,
++        n_classes=n_classes,
++        seed=seed,
++        n_init=5,
++        max_iter=50,
++    )
++
++    align_note = "direct"
++    if align_to_head:
++        head_preds = snap["logits"].argmax(dim=-1).numpy()
++        assign_np = assignments.detach().cpu().numpy()
++        # Check whether head uses novel columns; fallback to ref_novel_centroids if sparse
++        nov_hits = int(np.sum((assign_np >= n_known) & (head_preds >= n_known)))
++        if nov_hits >= (n_classes - n_known):
++            perm = _hungarian_novel_perm_from_cooccurrence(
++                assign_np, head_preds, n_known, n_classes
++            )
++            assignments, centroids = _apply_novel_permutation(assignments, centroids, perm, n_known)
++            align_note = "hungarian_head_cooc"
++        elif ref_novel_centroids is not None:
++            perm = _hungarian_novel_perm_from_centroids(centroids[n_known:], ref_novel_centroids.to(device))
++            assignments, centroids = _apply_novel_permutation(assignments, centroids, perm, n_known)
++            align_note = "hungarian_ref_centroid"
++    elif ref_novel_centroids is not None:
++        perm = _hungarian_novel_perm_from_centroids(centroids[n_known:], ref_novel_centroids.to(device))
++        assignments, centroids = _apply_novel_permutation(assignments, centroids, perm, n_known)
++        align_note = "hungarian_ref_centroid"
++
++    bank = method._components().prototypes
++    seeded_kn = 0
++    for c in range(n_known):
++        m = labeled & (targets == c)
++        if torch.any(m):
++            centroid = parts[m].mean(dim=0)
++            bank.prototypes[c].copy_(F.normalize(centroid, dim=-1).to(bank.prototypes.dtype))
++            seeded_kn += 1
++
++    seeded_nov = 0
++    nov_sizes: list[int] = []
++    for c in range(n_known, n_classes):
++        m = unlabeled & (assignments == c)
++        cnt = int(m.sum().item())
++        nov_sizes.append(cnt)
++        if cnt > 0:
++            centroid = parts[m].mean(dim=0)
++            bank.prototypes[c].copy_(F.normalize(centroid, dim=-1).to(bank.prototypes.dtype))
++            seeded_nov += 1
++
++    synced_head = 0
++    if sync_head_novel:
++        synced_head = _sync_classification_head_novel_rows(
++            model, ce_feats, assignments, labeled, n_known, n_classes, teacher=teacher
++        )
++
++    min_sz = min(nov_sizes) if nov_sizes else 0
++    max_sz = max(nov_sizes) if nov_sizes else 0
++    print(
++        f"[SS-KMEANS PROTO {tag}] align={align_note} | seeded Kn={seeded_kn}/{n_known} "
++        f"Nov={seeded_nov}/{n_classes - n_known} (cluster_size min/max={min_sz}/{max_sz}) | "
++        f"head_novel_synced={synced_head}",
++        flush=True,
++    )
++    return centroids[n_known:].detach().cpu().clone()
++
++
++@torch.no_grad()
++def run_consensus_cluster_pseudo_round(
++    model: Any,
++    adapter: Any,
++    method: Any,
++    loader: Any,
++    device: torch.device,
++    cluster_store: ClusterPseudoStore,
++    *,
++    n_known: int,
++    n_classes: int,
++    epoch_display: int,
++    seed: int,
++    n_restarts: int = 10,
++    consensus_threshold: float = 0.8,
++    ref_novel_centroids: torch.Tensor | None = None,
++    train_truth: np.ndarray | None = None,
++    buckets: dict[str, set[int]] | None = None,
++) -> tuple[torch.Tensor, dict[str, Any]]:
++    """Fix 2: Per-sample multi-restart SS-KMeans consensus novel pseudo-labeling.
++
++    1. Runs `n_restarts` independent SS-KMeans runs (n_init=1 each) on global cl_features.
++    2. Aligns restart 0's novel clusters to `ref_novel_centroids` via Hungarian (stable IDs across rounds).
++    3. Aligns restarts 1..R-1 to restart 0 via Hungarian on unlabeled co-occurrence.
++    4. For every unlabeled sample, computes consensus_label = mode and consensus_conf = agreement_frac.
++    5. Selects samples with consensus_label >= n_known (NO D1!) and consensus_conf >= consensus_threshold.
++    6. Refreshes ClusterPseudoStore and syncs novel prototype rows [n_known..n_classes-1].
++    """
++    snap = _collect_distribution_features(model, adapter, method, loader, device)
++    cl_feats = snap["cl_feats"].to(device)
++    parts = snap["parts"].to(device) if snap["parts"] is not None else None
++    targets = torch.as_tensor(snap["targets"], dtype=torch.long, device=device)
++    labeled = torch.as_tensor(snap["labeled"], dtype=torch.bool, device=device)
++    unlabeled_np = ~snap["labeled"]
++    sids_np = snap["sample_ids"]
++    n_restarts = max(2, int(n_restarts))
++
++    # Run R independent restarts (n_init=1 each!)
++    all_assign_np: list[np.ndarray] = []
++    ref_assign_0: np.ndarray | None = None
++    ref_cents_0: torch.Tensor | None = None
++
++    for r in range(n_restarts):
++        r_seed = int(seed) * 1009 + int(epoch_display) * 37 + r * 13
++        assign_r, cents_r, _ = _ss_kmeans_single_restart(
++            cl_feats,
++            targets,
++            labeled,
++            n_known=n_known,
++            n_classes=n_classes,
++            seed=r_seed,
++            max_iter=50,
++        )
++        if r == 0:
++            if ref_novel_centroids is not None:
++                perm0 = _hungarian_novel_perm_from_centroids(
++                    cents_r[n_known:], ref_novel_centroids.to(device)
++                )
++                assign_r, cents_r = _apply_novel_permutation(assign_r, cents_r, perm0, n_known)
++            else:
++                head_preds = snap["logits"].argmax(dim=-1).numpy()
++                assign_tmp = assign_r.detach().cpu().numpy()
++                if int(np.sum((assign_tmp >= n_known) & (head_preds >= n_known))) >= (n_classes - n_known):
++                    perm0 = _hungarian_novel_perm_from_cooccurrence(
++                        assign_tmp, head_preds, n_known, n_classes
++                    )
++                    assign_r, cents_r = _apply_novel_permutation(assign_r, cents_r, perm0, n_known)
++            ref_assign_0 = assign_r.detach().cpu().numpy()
++            ref_cents_0 = cents_r.detach().clone()
++            all_assign_np.append(ref_assign_0)
++        else:
++            assert ref_assign_0 is not None
++            assign_np = assign_r.detach().cpu().numpy()
++            perm_r = _hungarian_novel_perm_from_cooccurrence(
++                assign_np, ref_assign_0, n_known, n_classes
++            )
++            # Remap novel labels only
++            remapped = assign_np.copy()
++            nov_m = assign_np >= n_known
++            remapped[nov_m] = perm_r[assign_np[nov_m] - n_known] + n_known
++            all_assign_np.append(remapped)
++
++    assert ref_cents_0 is not None and ref_assign_0 is not None
++    # Votes matrix: [R, N]
++    votes = np.stack(all_assign_np, axis=0)
++    u_indices = np.flatnonzero(unlabeled_np)
++    u_votes = votes[:, u_indices]  # [R, N_u]
++
++    # Per-sample mode and consensus agreement across R restarts
++    n_u = len(u_indices)
++    counts_mat = np.zeros((n_u, n_classes), dtype=np.int32)
++    row_idx = np.arange(n_u)
++    for r in range(n_restarts):
++        np.add.at(counts_mat, (row_idx, u_votes[r]), 1)
++    cons_label = counts_mat.argmax(axis=1)
++    cons_conf = counts_mat[row_idx, cons_label] / float(n_restarts)
++
++    # Single rule: novel consensus label >= n_known AND consensus_conf >= threshold (NO D1!)
++    keep_u = (cons_label >= n_known) & (cons_conf >= float(consensus_threshold) - 1e-9)
++    kept_positions = u_indices[keep_u]
++    kept_labels = cons_label[keep_u]
++    kept_confs = cons_conf[keep_u]
++
++    pairs = [(int(sids_np[pos]), int(lbl)) for pos, lbl in zip(kept_positions.tolist(), kept_labels.tolist())]
++    n_selected = cluster_store.replace_all(pairs)
++
++    # Compute updated persistent novel centroids on cl_feats (from consensus samples, fallback to ref_cents_0)
++    new_ref_novel = ref_cents_0[n_known:].clone()
++    cons_full = torch.full((len(sids_np),), -1, dtype=torch.long, device=device)
++    if len(kept_positions) > 0:
++        cons_full[torch.as_tensor(kept_positions, dtype=torch.long, device=device)] = torch.as_tensor(
++            kept_labels, dtype=torch.long, device=device
++        )
++    bank = method._components().prototypes if method is not None else None
++    synced_from_cons = 0
++    for c in range(n_known, n_classes):
++        m_cons = cons_full == c
++        if torch.any(m_cons):
++            new_ref_novel[c - n_known] = F.normalize(cl_feats[m_cons].mean(dim=0, keepdim=True), dim=-1).squeeze(0)
++            if bank is not None and parts is not None:
++                bank.prototypes[c].copy_(F.normalize(parts[m_cons].mean(dim=0), dim=-1).to(bank.prototypes.dtype))
++            synced_from_cons += 1
++        elif bank is not None and parts is not None:
++            m_ref = torch.as_tensor(ref_assign_0 == c, dtype=torch.bool, device=device) & (~labeled)
++            if torch.any(m_ref):
++                bank.prototypes[c].copy_(F.normalize(parts[m_ref].mean(dim=0), dim=-1).to(bank.prototypes.dtype))
++
++    # Read-only retrospective audit (never influences selection)
++    summary: dict[str, Any] = {
++        "epoch": epoch_display,
++        "selected": n_selected,
++        "unlabeled_total": int(n_u),
++        "active_novel_clusters": synced_from_cons,
++        "mean_conf": round(float(kept_confs.mean()), 3) if len(kept_confs) else 0.0,
++    }
++    if train_truth is not None and len(kept_positions) > 0:
++        kept_sids = sids_np[kept_positions]
++        truths = train_truth[kept_sids]
++        true_kn = int(np.sum(truths < n_known))
++        leak_kn_pct = 100.0 * true_kn / max(n_selected, 1)
++        by_cls: dict[int, list[int]] = {}
++        for lbl, tr in zip(kept_labels.tolist(), truths.tolist()):
++            by_cls.setdefault(lbl, []).append(tr)
++        pur_num = 0.0
++        for tr_list in by_cls.values():
++            _, cnts = np.unique(tr_list, return_counts=True)
++            pur_num += float(cnts.max())
++        purity_pct = 100.0 * pur_num / max(n_selected, 1)
++        covered_nov = {int(t) for t in truths.tolist() if int(t) >= n_known}
++        u_few = buckets["u_few"] if buckets is not None else set()
++        cov_few = len(covered_nov & u_few)
++        # Specifically audit purity of clusters whose majority GT is in NovFew (checks tail-merging!)
++        few_pur_num = 0.0
++        few_den = 0
++        for tr_list in by_cls.values():
++            vals, cnts = np.unique(tr_list, return_counts=True)
++            maj = int(vals[int(np.argmax(cnts))])
++            if maj in u_few:
++                few_pur_num += float(cnts.max())
++                few_den += len(tr_list)
++        few_purity_pct = (100.0 * few_pur_num / few_den) if few_den > 0 else 0.0
++        summary.update({
++            "purity_pct": round(purity_pct, 2),
++            "nov_few_purity_pct": round(few_purity_pct, 2),
++            "leak_kn_to_nov_pct": round(leak_kn_pct, 2),
++            "covered_true_novel": len(covered_nov),
++            "covered_novel_few": cov_few,
++        })
++        print(
++            f"[AUDIT CONSENSUS] ep={epoch_display:3d} | R={n_restarts} thr={consensus_threshold:.2f} | "
++            f"selected={n_selected}/{n_u} ({100.0 * n_selected / max(n_u, 1):.1f}%) clusters={synced_from_cons}/{n_classes - n_known} | "
++            f"purity={purity_pct:5.1f}% (NovFew_pur={few_purity_pct:5.1f}%) leak_kn->nov={leak_kn_pct:4.1f}% | "
++            f"true_nov_cov={len(covered_nov)}/{n_classes - n_known} (NovFew={cov_few}/{len(u_few)}) | "
++            f"mean_conf={summary['mean_conf']:.3f}",
++            flush=True,
++        )
++    else:
++        print(
++            f"[AUDIT CONSENSUS] ep={epoch_display:3d} | R={n_restarts} thr={consensus_threshold:.2f} | "
++            f"selected={n_selected}/{n_u} clusters={synced_from_cons}/{n_classes - n_known}",
++            flush=True,
++        )
++    return new_ref_novel.detach().cpu().clone(), summary

@@ -1,16 +1,13 @@
-"""Unified Kaggle launcher for ProtoTail Schedules #1-#6 (prototail_nguyen_v2_schedules).
+"""Unified Kaggle launcher for ProtoTail V3 root fixes (E1 / E2 / E3) + Schedules #1-#6.
 
-Runs all 6 experimental schedules from a SINGLE branch on top of the verified
-diagnostic bundle + math-equivalent speedup.patch + rich stdout/JSONL auditing:
+V3 Root-Fix Experiments (default: 100 epochs, eval_interval=10, 5-restart KMeans eval, Teacher ON):
 
-    python prototail-kit/kaggle_push.py --schedule s1   # #1: Proto known -> D2 -> Proto novel (no D1)
-    python prototail-kit/kaggle_push.py --schedule s5   # #5: Proto known -> D2 (no Proto novel, no D1)
-    python prototail-kit/kaggle_push.py --schedule s2   # #2: #1 + Guarded D1 late
-    python prototail-kit/kaggle_push.py --schedule s3   # #3: Interleaved EM (D2 -> Proto novel -> Guarded D1)
-    python prototail-kit/kaggle_push.py --schedule s4   # #4: Early D1 -> Late D2 -> Proto novel
-    python prototail-kit/kaggle_push.py --schedule s6   # #6: Joint 2-Tier Unbalanced Sinkhorn OT (ideal.md)
+    python prototail-kit/kaggle_push.py --exp e1-bacon  --seed 0
+    python prototail-kit/kaggle_push.py --exp e1-proto  --seed 0
+    python prototail-kit/kaggle_push.py --exp e2-part   --seed 0
+    python prototail-kit/kaggle_push.py --exp e3-pseudo --seed 0
 
-Legacy modes without --schedule also remain supported via --config.
+Schedules #1-#6 (--schedule s1..s6) and legacy --config modes remain supported.
 """
 
 from __future__ import annotations
@@ -34,6 +31,7 @@ KIT = Path(__file__).resolve().parent
 KIT_LF_FILES = (
     "speedup.patch",
     "schedules_audit.patch",
+    "v3_part_fix.patch",
     "diagnostics.patch",
     "prepare.py",
     "manifest.json",
@@ -41,19 +39,71 @@ KIT_LF_FILES = (
     "full-tail.original.py",
 )
 SPEEDUP_PATCH_FILE = "speedup.patch"
-SPEEDUP_PATCH_SHA256 = '4b39c1a664c16b0d7971b8cbcd2ac183664a878aa0366a7bf419b950ec33eec7'
+SPEEDUP_PATCH_SHA256 = "4b39c1a664c16b0d7971b8cbcd2ac183664a878aa0366a7bf419b950ec33eec7"
 SCHEDULES_PATCH_FILE = "schedules_audit.patch"
-SCHEDULES_PATCH_SHA256 = '18982edaaf2cf480c95b778c81abf7419ed110ef4fb780f478b168a2537c6391'
+SCHEDULES_PATCH_SHA256 = "18982edaaf2cf480c95b778c81abf7419ed110ef4fb780f478b168a2537c6391"
+V3_PATCH_FILE = "v3_part_fix.patch"
+V3_PATCH_SHA256 = "bdd9e4340afbb4b6531a4432da37fee18f1c0b9bec56738d4640c1fc19b01bb5"
 EXPECTED_DIAG_BUNDLE_SHA256 = "3a039869306600f51e8a3a54169e1d2d60980f951bec2210b512f211515b017a"
 
 LF_NORMALIZE_TARGETS = (
     "kaggle_train.py",
     "src/prototail_gcd/baselines/bacon/adapter.py",
     "src/prototail_gcd/baselines/bacon/model.py",
+    "src/prototail_gcd/methods/prototail.py",
     "src/prototail_gcd/models/dino_backbone.py",
+    "src/prototail_gcd/pseudo/paper_selector.py",
+    "src/prototail_gcd/train.py",
     "src/prototail_gcd/training/engine.py",
     "src/prototail_gcd/training/momentum_teacher.py",
 )
+
+V3_EXP_SPECS: dict[str, tuple[str, str, str, list[str]]] = {
+    "e1_bacon": (
+        "e1-bacon",
+        "prototype-tail",
+        "E1a: Pure BaCon + GlobalEMATeacher (no ProtoTail parts, no pseudo)",
+        ["--v3-mode", "e1_bacon", "--use-momentum-teacher"],
+    ),
+    "e1_proto": (
+        "e1-proto",
+        "prototype-tail",
+        "E1b: Current Proto+Tail + GlobalEMATeacher (baseline part branch, no pseudo)",
+        ["--v3-mode", "e1_proto", "--use-parts", "--gate-warm-start-from-support", "--use-momentum-teacher"],
+    ),
+    "e2_part_fix": (
+        "e2-part",
+        "prototype-tail",
+        "E2: Proto+Tail + Teacher + Fix 1 (2-view part self-distill + SS-KMeans init + continuous novel EMA) + Fix 4 (fixed capacity gates)",
+        ["--v3-mode", "e2_part_fix", "--use-parts", "--use-momentum-teacher"],
+    ),
+    "e3_part_cluster_pseudo": (
+        "e3-pseudo",
+        "full-tail",
+        "E3: E2 + Fix 2 (per-sample SS-KMeans multi-restart consensus novel pseudo-labels, no D1, no inline head-argmax)",
+        ["--v3-mode", "e3_part_cluster_pseudo", "--use-parts", "--use-momentum-teacher"],
+    ),
+}
+
+V3_EXP_ALIASES: dict[str, str] = {
+    "e1_bacon": "e1_bacon",
+    "e1-bacon": "e1_bacon",
+    "e1a": "e1_bacon",
+    "bacon": "e1_bacon",
+    "e1_proto": "e1_proto",
+    "e1-proto": "e1_proto",
+    "e1b": "e1_proto",
+    "e2": "e2_part_fix",
+    "e2_part": "e2_part_fix",
+    "e2-part": "e2_part_fix",
+    "e2_part_fix": "e2_part_fix",
+    "e2-part-fix": "e2_part_fix",
+    "e3": "e3_part_cluster_pseudo",
+    "e3_pseudo": "e3_part_cluster_pseudo",
+    "e3-pseudo": "e3_part_cluster_pseudo",
+    "e3_part_cluster_pseudo": "e3_part_cluster_pseudo",
+    "e3-part-cluster-pseudo": "e3_part_cluster_pseudo",
+}
 
 SCHEDULE_SPECS = {
     "s1_d2_proto": ("s1", "#1: Proto known -> D2 -> Proto novel (NO D1)"),
@@ -203,7 +253,14 @@ def _extract_bundle_b64(runner_text: str) -> str:
     raise RuntimeError("Expected BUNDLE_B64 assignment in runner script")
 
 
-def _rewrite_runner_flags(runner_text: str, run_name: str, extra_flags: list[str]) -> str:
+def _rewrite_runner_flags(
+    runner_text: str,
+    run_name: str,
+    extra_flags: list[str],
+    *,
+    epochs: int | None = None,
+    eval_interval: int | None = None,
+) -> str:
     updated, count_name = re.subn(
         r'"--run-name", "[^"]+"',
         f'"--run-name", {json.dumps(run_name)}',
@@ -218,6 +275,24 @@ def _rewrite_runner_flags(runner_text: str, run_name: str, extra_flags: list[str
     )
     if count_name != 1 or count_flags != 1:
         raise RuntimeError("Failed to update run_name or extra_flags in runner template")
+    if epochs is not None:
+        updated, count_ep = re.subn(
+            r'"--epochs", "[^"]+"',
+            f'"--epochs", "{int(epochs)}"',
+            updated,
+            count=1,
+        )
+        if count_ep != 1:
+            raise RuntimeError("Failed to update --epochs in runner template")
+    if eval_interval is not None:
+        updated, count_ei = re.subn(
+            r'"--eval-interval", "[^"]+"',
+            f'"--eval-interval", "{int(eval_interval)}"',
+            updated,
+            count=1,
+        )
+        if count_ei != 1:
+            raise RuntimeError("Failed to update --eval-interval in runner template")
     compile(updated, "run_script.py", "exec")
     return updated
 
@@ -251,7 +326,13 @@ def _inject_no_teacher(runner_text: str) -> str:
     return updated
 
 
-def _inject_patches(runner_text: str, *, include_speedup: bool, include_schedules: bool) -> tuple[str, str | None, str | None]:
+def _inject_patches(
+    runner_text: str,
+    *,
+    include_speedup: bool,
+    include_schedules: bool,
+    include_v3: bool,
+) -> tuple[str, str | None, str | None, str | None]:
     anchor = "# 2. Execute training"
     if runner_text.count(anchor) != 1:
         raise RuntimeError("Expected single '# 2. Execute training' anchor")
@@ -264,6 +345,7 @@ def _inject_patches(runner_text: str, *, include_speedup: bool, include_schedule
     ]
     sp_sha: str | None = None
     sc_sha: str | None = None
+    v3_sha: str | None = None
     if include_speedup:
         sp_diff = (KIT / SPEEDUP_PATCH_FILE).read_bytes().replace(b"\r\n", b"\n").decode("utf-8")
         sp_sha = hashlib.sha256(sp_diff.encode("utf-8")).hexdigest()
@@ -288,13 +370,32 @@ def _inject_patches(runner_text: str, *, include_speedup: bool, include_schedule
             "subprocess.run(['git', '-c', 'core.autocrlf=false', 'apply', '--check', str(sched_patch)], cwd=target_dir, check=True)",
             "subprocess.run(['git', '-c', 'core.autocrlf=false', 'apply', str(sched_patch)], cwd=target_dir, check=True)",
         ])
+    if include_v3:
+        if not (include_speedup and include_schedules):
+            raise SystemExit("v3_part_fix.patch requires speedup.patch and schedules_audit.patch.")
+        v3_diff = (KIT / V3_PATCH_FILE).read_bytes().replace(b"\r\n", b"\n").decode("utf-8")
+        v3_sha = hashlib.sha256(v3_diff.encode("utf-8")).hexdigest()
+        if v3_sha != V3_PATCH_SHA256:
+            raise SystemExit(f"V3 patch SHA256 mismatch: {v3_sha} != {V3_PATCH_SHA256}")
+        lines.extend([
+            "v3_patch = Path(target_dir) / '.v3_part_fix.patch'",
+            "v3_patch.write_bytes(" + repr(v3_diff) + ".encode('utf-8'))",
+            "subprocess.run(['git', '-c', 'core.autocrlf=false', 'apply', '--check', str(v3_patch)], cwd=target_dir, check=True)",
+            "subprocess.run(['git', '-c', 'core.autocrlf=false', 'apply', str(v3_patch)], cwd=target_dir, check=True)",
+        ])
     inject = "\n".join(lines) + "\n"
     updated = runner_text.replace(anchor, inject + "\n" + anchor, 1)
     compile(updated, "run_script.py", "exec")
-    return updated, sp_sha, sc_sha
+    return updated, sp_sha, sc_sha, v3_sha
 
 
-def _verify_runner(runner_text: str, *, include_speedup: bool, include_schedules: bool) -> None:
+def _verify_runner(
+    runner_text: str,
+    *,
+    include_speedup: bool,
+    include_schedules: bool,
+    include_v3: bool,
+) -> None:
     raw_zip = base64.b64decode(_extract_bundle_b64(runner_text))
     with tempfile.TemporaryDirectory() as tmp:
         work = Path(tmp)
@@ -314,88 +415,148 @@ def _verify_runner(runner_text: str, *, include_speedup: bool, include_schedules
             sc.write_bytes((KIT / SCHEDULES_PATCH_FILE).read_bytes().replace(b"\r\n", b"\n"))
             subprocess.run(["git", "-c", "core.autocrlf=false", "apply", "--check", str(sc)], cwd=work, check=True)
             subprocess.run(["git", "-c", "core.autocrlf=false", "apply", str(sc)], cwd=work, check=True)
+        if include_v3:
+            v3 = work / ".v3_part_fix.patch"
+            v3.write_bytes((KIT / V3_PATCH_FILE).read_bytes().replace(b"\r\n", b"\n"))
+            subprocess.run(["git", "-c", "core.autocrlf=false", "apply", "--check", str(v3)], cwd=work, check=True)
+            subprocess.run(["git", "-c", "core.autocrlf=false", "apply", str(v3)], cwd=work, check=True)
         subprocess.run([sys.executable, "-m", "compileall", "-q", "src/prototail_gcd", "kaggle_train.py"], cwd=work, check=True)
         if include_schedules:
             assert (work / "src/prototail_gcd/schedules.py").is_file()
+        if include_v3:
+            assert (work / "src/prototail_gcd/v3_fixes.py").is_file()
 
 
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument(
+        "--exp",
+        "--v3-mode",
+        dest="exp",
+        default=None,
+        help="V3 root-fix experiment: e1-bacon | e1-proto | e2-part | e3-pseudo",
+    )
+    parser.add_argument(
         "--schedule",
         default="none",
-        help="Schedule #1-#6: s1|s2|s3|s4|s5|s6 (or s1_d2_proto..s6_joint_ot, or none for legacy --config)",
+        help="V2 Schedule #1-#6: s1|s2|s3|s4|s5|s6 (or none)",
     )
     parser.add_argument(
         "--config",
         default=None,
-        help="Defaults to Full when --schedule is set; otherwise Prototype_Tailaware, Full, Full_no_Teacher, Prototype, Pseudo, Base",
+        help="Legacy --config mode when neither --exp nor --schedule is set",
     )
+    parser.add_argument("--seed", type=int, default=0, help="Training random seed (default: 0)")
+    parser.add_argument("--epochs", type=int, default=None, help="Override epochs (default: 100 for --exp, 200 otherwise)")
+    parser.add_argument("--eval-interval", type=int, default=None, help="Override eval interval (default: 10 for --exp, 5 otherwise)")
+    parser.add_argument("--eval-kmeans-restarts", type=int, default=None, help="Number of KMeans seeds to average per eval (default: 5 for --exp)")
+    parser.add_argument("--detach-part-backbone", action="store_true", help="Detach patch_tokens before LatentPartModule (for E2/E3 ablation)")
+    parser.add_argument("--consensus-restarts", type=int, default=None, help="Override E3 SS-KMeans consensus restarts (default: 10)")
+    parser.add_argument("--consensus-threshold", type=float, default=None, help="Override E3 per-sample consensus threshold (default: 0.8)")
     parser.add_argument("--baseline", default="bacon", choices=["bacon"])
     parser.add_argument("--dataset-name", default="imagenet100", choices=["imagenet100", "imagenet-100", "imagenet"])
     parser.add_argument("--imb-ratio", type=int, default=20, choices=[20])
     parser.add_argument("--kaggle-user", default=None, help="Override detected Kaggle username")
-    parser.add_argument("--tag", default=None, help="Slug suffix (default: UTC YYYYMMDD-HHMMSS; e.g. --tag v1)")
+    parser.add_argument("--tag", default=None, help="Slug suffix (default: UTC YYYYMMDD-HHMMSS)")
     parser.add_argument("--out", type=Path, default=None, help="Output build directory")
     parser.add_argument("--online", action="store_true", help="Pull wrapper from Kaggle before falling back to local snapshot")
-    parser.add_argument("--no-teacher", action="store_true", help="Disable GlobalEMATeacher (passes --no-use-momentum-teacher)")
-    parser.add_argument("--no-speedup", action="store_true", help="Disable speedup.patch (only allowed when --schedule none)")
+    parser.add_argument("--no-teacher", action="store_true", help="Disable GlobalEMATeacher")
+    parser.add_argument("--no-speedup", action="store_true", help="Disable speedup.patch (legacy only)")
     parser.add_argument("--private", action="store_true", help="Keep Kaggle notebook private instead of public")
     parser.add_argument("--dry-run", action="store_true", help="Build and verify files without pushing")
     args = parser.parse_args()
 
+    v3_key: str | None = None
+    if args.exp:
+        raw_exp = args.exp.strip().lower()
+        v3_key = V3_EXP_ALIASES.get(raw_exp)
+        if v3_key is None:
+            raise SystemExit(f"Unsupported --exp {args.exp!r}. Use e1-bacon | e1-proto | e2-part | e3-pseudo.")
+        if args.schedule and args.schedule.strip().lower() not in ("none", "legacy"):
+            raise SystemExit("Cannot combine --exp with --schedule.")
+
     sched_key_raw = args.schedule.strip().lower().replace("-", "_")
     if sched_key_raw not in SCHEDULE_ALIASES:
-        raise SystemExit(f"Unsupported --schedule {args.schedule!r}. Use s1..s6 (or s1_d2_proto..s6_joint_ot, or none).")
+        raise SystemExit(f"Unsupported --schedule {args.schedule!r}.")
     schedule_name = SCHEDULE_ALIASES[sched_key_raw]
 
-    cfg_str = args.config or ("Full" if schedule_name is not None else None)
-    if not cfg_str:
-        raise SystemExit("Pass --schedule s1..s6 OR --config Prototype_Tailaware|Full|Full_no_Teacher|Prototype|Pseudo|Base.")
-    alias_key = cfg_str.strip().lower().replace(" ", "")
-    spec_key = CONFIG_ALIASES.get(alias_key)
-    if spec_key is None:
-        raise SystemExit(f"Unsupported --config {cfg_str!r}.")
-    if args.no_teacher and spec_key == "full":
-        spec_key = "full_no_teacher"
-    disable_teacher = args.no_teacher or spec_key == "full_no_teacher"
+    disable_teacher = bool(args.no_teacher)
     use_speedup = not args.no_speedup
-    use_schedules_patch = schedule_name is not None
+    use_schedules_patch = (schedule_name is not None) or (v3_key is not None)
+    use_v3_patch = v3_key is not None
 
-    mode, run_name, extra_flags, use_diagnostics_patch = CONFIG_SPECS[spec_key]
-    extra_flags = list(extra_flags)
-    if schedule_name is not None:
-        short_id, sched_desc = SCHEDULE_SPECS[schedule_name]
-        run_name = f"bacon_imagenet100_{schedule_name}_imb20" + ("_noteacher" if disable_teacher else "")
-        extra_flags.extend(["--schedule", schedule_name])
-        slug_base = f"pt-{short_id}" + ("-nt" if disable_teacher else "")
-        out_leaf = schedule_name + ("-nt" if disable_teacher else "")
+    if v3_key is not None:
+        short_id, prepare_mode, desc, base_flags = V3_EXP_SPECS[v3_key]
+        epochs = int(args.epochs) if args.epochs is not None else 100
+        eval_interval = int(args.eval_interval) if args.eval_interval is not None else 10
+        extra_flags = list(base_flags)
+        if disable_teacher:
+            extra_flags = [f for f in extra_flags if f != "--use-momentum-teacher"]
+            extra_flags.append("--no-use-momentum-teacher")
+        extra_flags.extend(["--seed", str(args.seed)])
+        if args.detach_part_backbone:
+            extra_flags.append("--detach-part-backbone")
+        if args.eval_kmeans_restarts is not None:
+            extra_flags.extend(["--eval-kmeans-restarts", str(args.eval_kmeans_restarts)])
+        if args.consensus_restarts is not None:
+            extra_flags.extend(["--consensus-restarts", str(args.consensus_restarts)])
+        if args.consensus_threshold is not None:
+            extra_flags.extend(["--consensus-threshold", str(args.consensus_threshold)])
+        suffix_run = f"_s{args.seed}" + ("_det" if args.detach_part_backbone else "") + ("_nt" if disable_teacher else "")
+        run_name = f"bacon_imagenet100_{v3_key}_imb20_ep{epochs}{suffix_run}"
+        slug_base = f"pt-{short_id}-s{args.seed}" + ("-det" if args.detach_part_backbone else "") + ("-nt" if disable_teacher else "")
+        out_leaf = f"{v3_key}-s{args.seed}" + ("-det" if args.detach_part_backbone else "") + ("-nt" if disable_teacher else "")
+        mode_label = f"v3:{v3_key} — {desc}"
     else:
-        sched_desc = "legacy (no --schedule)"
-        slug_base = f"pt-diag-{mode}"
-        out_leaf = mode
+        epochs = args.epochs
+        eval_interval = args.eval_interval
+        cfg_str = args.config or ("Full" if schedule_name is not None else None)
+        if not cfg_str:
+            raise SystemExit("Pass --exp e1-bacon|e1-proto|e2-part|e3-pseudo OR --schedule s1..s6 OR --config ...")
+        alias_key = cfg_str.strip().lower().replace(" ", "")
+        spec_key = CONFIG_ALIASES.get(alias_key)
+        if spec_key is None:
+            raise SystemExit(f"Unsupported --config {cfg_str!r}.")
+        if args.no_teacher and spec_key == "full":
+            spec_key = "full_no_teacher"
+        disable_teacher = args.no_teacher or spec_key == "full_no_teacher"
+        mode, run_name, extra_flags, use_diagnostics_patch = CONFIG_SPECS[spec_key]
+        if not use_diagnostics_patch:
+            raise SystemExit("Requires diagnostics-patched base (Full / Prototype_Tailaware).")
+        extra_flags = list(extra_flags)
+        if args.seed != 0:
+            extra_flags.extend(["--seed", str(args.seed)])
+        if schedule_name is not None:
+            short_id, sched_desc = SCHEDULE_SPECS[schedule_name]
+            run_name = f"bacon_imagenet100_{schedule_name}_imb20" + ("_noteacher" if disable_teacher else "")
+            extra_flags.extend(["--schedule", schedule_name])
+            slug_base = f"pt-{short_id}" + ("-nt" if disable_teacher else "")
+            out_leaf = schedule_name + ("-nt" if disable_teacher else "")
+            mode_label = f"schedule:{schedule_name} — {sched_desc}"
+        else:
+            slug_base = f"pt-diag-{mode}"
+            out_leaf = mode
+            mode_label = f"legacy:{mode}"
+        prepare_mode = "full-tail" if mode in ("full-tail", "full-no-teacher") else "prototype-tail"
 
     owner = detect_kaggle_username(args.kaggle_user)
     tag = args.tag or datetime.now(timezone.utc).strftime("%Y%m%d-%H%M%S")
     slug = f"{slug_base}-{tag}"
     if not re.fullmatch(r"[a-z0-9]+(?:-[a-z0-9]+)*", slug) or len(slug) > 50:
-        raise SystemExit("Invalid tag: use lowercase letters/digits and single dashes, up to 50 characters in total slug.")
+        raise SystemExit(f"Invalid slug {slug!r} (len={len(slug)}): lowercase letters/digits/dashes, max 50 chars. Pass a shorter --tag.")
 
     out_dir = args.out or (KIT / "runs" / tag / out_leaf)
     if out_dir.exists():
         raise SystemExit(f"Output directory already exists: {out_dir}")
 
     print(f"[Active Kaggle Account] {owner}")
-    print(f"[Schedule]              {schedule_name or 'none'} — {sched_desc}")
+    print(f"[Mode]                  {mode_label}")
     print(f"[Run Name]              {run_name}")
-    print(f"[Clustering]            sklearn_cpu (original KMeans)")
-    print(f"[Teacher]               {'DISABLED (--no-use-momentum-teacher)' if disable_teacher else 'config default'}")
-    print(f"[Speedup Patch]         {'ENABLED' if use_speedup else 'DISABLED'}")
+    print(f"[Seed / Epochs / Eval]  seed={args.seed} | epochs={epochs or 200} | eval_interval={eval_interval or 5}")
+    print(f"[Clustering]            sklearn_cpu (original KMeans{', 5-restart mean±std' if use_v3_patch else ''})")
+    print(f"[Teacher]               {'DISABLED' if disable_teacher else 'ACTIVE (GlobalEMATeacher m0=0.996)'}")
+    print(f"[Patches]               speedup={use_speedup} schedules={use_schedules_patch} v3_fix={use_v3_patch}")
 
-    if not use_diagnostics_patch:
-        raise SystemExit("Schedules v2 branch requires diagnostics-patched base (Full / Prototype_Tailaware).")
-
-    prepare_mode = "full-tail" if mode in ("full-tail", "full-no-teacher") else "prototype-tail"
     cmd = [
         sys.executable, str(KIT / "prepare.py"), prepare_mode,
         "--owner", owner, "--tag", tag, "--out", str(out_dir),
@@ -406,18 +567,34 @@ def main() -> None:
 
     kernel_dir = out_dir / "kernel"
     runner_path = kernel_dir / "run_script.py"
-    updated_runner = _rewrite_runner_flags(runner_path.read_text(encoding="utf-8"), run_name, extra_flags)
-    if disable_teacher:
+    updated_runner = _rewrite_runner_flags(
+        runner_path.read_text(encoding="utf-8"),
+        run_name,
+        extra_flags,
+        epochs=epochs,
+        eval_interval=eval_interval,
+    )
+    if disable_teacher and not use_v3_patch:
         updated_runner = _inject_no_teacher(updated_runner)
-    if use_speedup or use_schedules_patch:
-        updated_runner, sp_sha, sc_sha = _inject_patches(
-            updated_runner, include_speedup=use_speedup, include_schedules=use_schedules_patch
+    if use_speedup or use_schedules_patch or use_v3_patch:
+        updated_runner, sp_sha, sc_sha, v3_sha = _inject_patches(
+            updated_runner,
+            include_speedup=use_speedup,
+            include_schedules=use_schedules_patch,
+            include_v3=use_v3_patch,
         )
-        _verify_runner(updated_runner, include_speedup=use_speedup, include_schedules=use_schedules_patch)
+        _verify_runner(
+            updated_runner,
+            include_speedup=use_speedup,
+            include_schedules=use_schedules_patch,
+            include_v3=use_v3_patch,
+        )
         if sp_sha:
             print("Speedup Patch SHA256:  ", sp_sha)
         if sc_sha:
             print("Schedules Patch SHA256:", sc_sha)
+        if v3_sha:
+            print("V3 PartFix Patch SHA256:", v3_sha)
     runner_path.write_bytes(updated_runner.encode("utf-8"))
     print("Patched Runner SHA256: ", hashlib.sha256(updated_runner.encode("utf-8")).hexdigest())
 
