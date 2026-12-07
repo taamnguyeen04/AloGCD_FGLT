@@ -185,7 +185,7 @@ index 1e8286e..bdf7d81 100644
              model.classification_backbone,
              model.classification_head,
 diff --git a/src/prototail_gcd/data/imagenet100.py b/src/prototail_gcd/data/imagenet100.py
-index 02e0f71..9f00f1a 100644
+index 02e0f71..e414e34 100644
 --- a/src/prototail_gcd/data/imagenet100.py
 +++ b/src/prototail_gcd/data/imagenet100.py
 @@ -103,8 +103,38 @@ def resolve_imagenet100_root(root: Path) -> Path:
@@ -242,29 +242,44 @@ index 02e0f71..9f00f1a 100644
                  use_cmc = True
  
      if use_cmc and cmc_train.is_file():
-@@ -236,6 +271,21 @@ class _ImageNet100RawDataset(Dataset):
+@@ -236,6 +271,36 @@ class _ImageNet100RawDataset(Dataset):
                              if syn.is_dir() and (sub, syn.name) not in self.synset_map:
                                  self.synset_map[(sub, syn.name)] = syn
  
-+        # Lazy per-synset (prefix, int_id) -> full path index for O(1) zero-padding resolution
++        # Lazy per-synset indices:
++        #   1) (prefix, int_id) -> full path (handles zero-padding/extension differences)
++        #   2) sorted file list -> full path by local_idx (handles globally-numbered / renamed synset dirs)
 +        synset_id_index: dict[tuple[str, str], dict[tuple[str, int], str]] = {}
++        synset_sorted_files: dict[tuple[str, str], list[str]] = {}
++        img_exts = {".jpg", ".jpeg", ".png", ".webp", ".bmp"}
 +
-+        def _get_synset_index(key: tuple[str, str], sdir: Path) -> dict[tuple[str, int], str]:
-+            if key not in synset_id_index:
-+                idx_map: dict[tuple[str, int], str] = {}
-+                if sdir.is_dir():
-+                    for entry in sdir.iterdir():
-+                        if entry.is_file():
-+                            parsed_e = _parse_prefix_and_int(entry.name)
-+                            if parsed_e is not None and parsed_e not in idx_map:
-+                                idx_map[parsed_e] = str(entry)
-+                synset_id_index[key] = idx_map
-+            return synset_id_index[key]
++        def _ensure_synset_indexed(key: tuple[str, str], sdir: Path) -> None:
++            if key in synset_id_index:
++                return
++            idx_map: dict[tuple[str, int], str] = {}
++            files_list: list[str] = []
++            if sdir.is_dir():
++                entries = sorted(
++                    (
++                        e
++                        for e in sdir.iterdir()
++                        if e.is_file() and e.suffix.lower() in img_exts
++                    ),
++                    key=lambda p: p.name,
++                )
++                for entry in entries:
++                    s_entry = str(entry)
++                    files_list.append(s_entry)
++                    parsed_e = _parse_prefix_and_int(entry.name)
++                    if parsed_e is not None and parsed_e not in idx_map:
++                        idx_map[parsed_e] = s_entry
++            synset_id_index[key] = idx_map
++            synset_sorted_files[key] = files_list
 +
          with open(txt_path, "r", encoding="utf-8") as f:
              for line in f:
                  parts = line.strip().split()
-@@ -249,10 +299,16 @@ class _ImageNet100RawDataset(Dataset):
+@@ -249,10 +314,24 @@ class _ImageNet100RawDataset(Dataset):
                      p_parts = norm_rel.split("/")
                      if len(p_parts) >= 3:
                          sub_name, syn_name, fname = p_parts[0], p_parts[1], p_parts[2]
@@ -279,9 +294,17 @@ index 02e0f71..9f00f1a 100644
 +                        else:
 +                            parsed = _parse_prefix_and_int(fname)
 +                            if parsed is not None:
-+                                hit = _get_synset_index((sub_name, syn_name), syn_dir).get(parsed)
++                                key = (sub_name, syn_name)
++                                _ensure_synset_indexed(key, syn_dir)
++                                hit = synset_id_index[key].get(parsed)
 +                                if hit is not None:
 +                                    full_path = hit
++                                else:
++                                    # Positional fallback for CMC split (local_idx 0..N_c-1) on renamed synset folders
++                                    local_idx = parsed[1]
++                                    sfiles = synset_sorted_files[key]
++                                    if 0 <= local_idx < len(sfiles):
++                                        full_path = sfiles[local_idx]
                  self.img_paths.append(full_path)
                  self.targets.append(target)
  
