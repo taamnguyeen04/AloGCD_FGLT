@@ -1,13 +1,13 @@
-"""Unified Kaggle launcher for ProtoTail V3 root fixes (E1 / E2 / E3) + Schedules #1-#6.
+"""Unified Kaggle launcher for V4 Step-1 Anti-Collapse Suite + V3 root fixes + Schedules #1-#6.
 
-V3 Root-Fix Experiments (default: 100 epochs, eval_interval=10, 5-restart KMeans eval, Teacher ON):
+V4 Step-1 Experiments (default: 100 epochs, eval_interval=10, 5-restart KMeans eval, Teacher ON, TF32 OFF):
 
-    python prototail-kit/kaggle_push.py --exp e1-bacon  --seed 0
-    python prototail-kit/kaggle_push.py --exp e1-proto  --seed 0
-    python prototail-kit/kaggle_push.py --exp e2-part   --seed 0
-    python prototail-kit/kaggle_push.py --exp e3-pseudo --seed 0
+    python prototail-kit/kaggle_push.py --exp m1-lpft  --seed 0
+    python prototail-kit/kaggle_push.py --exp m2-full  --seed 0
+    python prototail-kit/kaggle_push.py --exp m2-gated --seed 0
+    python prototail-kit/kaggle_push.py --exp b-bia    --seed 0
 
-Schedules #1-#6 (--schedule s1..s6) and legacy --config modes remain supported.
+V3 Root-Fix Experiments (e1-bacon | e1-proto | e2-part | e3-pseudo), Schedules #1-#6, and legacy --config modes remain supported.
 """
 
 from __future__ import annotations
@@ -32,6 +32,7 @@ KIT_LF_FILES = (
     "speedup.patch",
     "schedules_audit.patch",
     "v3_part_fix.patch",
+    "v4_step1_collapse.patch",
     "diagnostics.patch",
     "prepare.py",
     "manifest.json",
@@ -44,6 +45,8 @@ SCHEDULES_PATCH_FILE = "schedules_audit.patch"
 SCHEDULES_PATCH_SHA256 = "18982edaaf2cf480c95b778c81abf7419ed110ef4fb780f478b168a2537c6391"
 V3_PATCH_FILE = "v3_part_fix.patch"
 V3_PATCH_SHA256 = "bdd9e4340afbb4b6531a4432da37fee18f1c0b9bec56738d4640c1fc19b01bb5"
+V4_PATCH_FILE = "v4_step1_collapse.patch"
+V4_PATCH_SHA256 = "47f6ab35c8a07a731813961d8f204bdd5361eeb9eac1ac34de9c52d568cd7579"
 EXPECTED_DIAG_BUNDLE_SHA256 = "3a039869306600f51e8a3a54169e1d2d60980f951bec2210b512f211515b017a"
 
 LF_NORMALIZE_TARGETS = (
@@ -103,6 +106,53 @@ V3_EXP_ALIASES: dict[str, str] = {
     "e3-pseudo": "e3_part_cluster_pseudo",
     "e3_part_cluster_pseudo": "e3_part_cluster_pseudo",
     "e3-part-cluster-pseudo": "e3_part_cluster_pseudo",
+}
+
+V4_EXP_SPECS: dict[str, tuple[str, str, str, list[str]]] = {
+    "m1_lpft": (
+        "m1-lpft",
+        "prototype-tail",
+        "M1: BaCon + Teacher + LP-FT (5-ep Block 11 freeze, backbone_lr_scale=0.2, 3-ep ramp)",
+        ["--v4-mode", "m1_lpft", "--use-momentum-teacher", "--disable-tf32", "--rank-audit"],
+    ),
+    "m2_full": (
+        "m2-full",
+        "prototype-tail",
+        "M2-full: M1 (LP-FT) + uniform full-space feature distillation to ep0 DINOv2 (no gate)",
+        ["--v4-mode", "m2_full", "--use-momentum-teacher", "--disable-tf32", "--rank-audit"],
+    ),
+    "m2_gated": (
+        "m2-gated",
+        "prototype-tail",
+        "M2-gated: M1 (LP-FT) + Known-distance-gated feature distillation to ep0 DINOv2 (zero-oracle D_L gate)",
+        ["--v4-mode", "m2_gated", "--use-momentum-teacher", "--disable-tf32", "--rank-audit"],
+    ),
+    "b_bia": (
+        "b-bia",
+        "prototype-tail",
+        "BIA Baseline (ICLR 2026): BaCon + Teacher + nuclear-norm Bures-Isotropy Alignment loss",
+        ["--v4-mode", "b_bia", "--use-momentum-teacher", "--disable-tf32", "--rank-audit"],
+    ),
+}
+
+V4_EXP_ALIASES: dict[str, str] = {
+    "m1": "m1_lpft",
+    "m1_lpft": "m1_lpft",
+    "m1-lpft": "m1_lpft",
+    "lpft": "m1_lpft",
+    "lp-ft": "m1_lpft",
+    "m2_full": "m2_full",
+    "m2-full": "m2_full",
+    "m2full": "m2_full",
+    "m2_gated": "m2_gated",
+    "m2-gated": "m2_gated",
+    "m2gated": "m2_gated",
+    "m2": "m2_gated",
+    "b_bia": "b_bia",
+    "b-bia": "b_bia",
+    "bia": "b_bia",
+    "bacon_bia": "b_bia",
+    "bacon-bia": "b_bia",
 }
 
 SCHEDULE_SPECS = {
@@ -332,7 +382,8 @@ def _inject_patches(
     include_speedup: bool,
     include_schedules: bool,
     include_v3: bool,
-) -> tuple[str, str | None, str | None, str | None]:
+    include_v4: bool = False,
+) -> tuple[str, str | None, str | None, str | None, str | None]:
     anchor = "# 2. Execute training"
     if runner_text.count(anchor) != 1:
         raise RuntimeError("Expected single '# 2. Execute training' anchor")
@@ -346,6 +397,7 @@ def _inject_patches(
     sp_sha: str | None = None
     sc_sha: str | None = None
     v3_sha: str | None = None
+    v4_sha: str | None = None
     if include_speedup:
         sp_diff = (KIT / SPEEDUP_PATCH_FILE).read_bytes().replace(b"\r\n", b"\n").decode("utf-8")
         sp_sha = hashlib.sha256(sp_diff.encode("utf-8")).hexdigest()
@@ -383,10 +435,23 @@ def _inject_patches(
             "subprocess.run(['git', '-c', 'core.autocrlf=false', 'apply', '--check', str(v3_patch)], cwd=target_dir, check=True)",
             "subprocess.run(['git', '-c', 'core.autocrlf=false', 'apply', str(v3_patch)], cwd=target_dir, check=True)",
         ])
+    if include_v4:
+        if not (include_speedup and include_schedules and include_v3):
+            raise SystemExit("v4_step1_collapse.patch requires speedup, schedules_audit, and v3_part_fix patches.")
+        v4_diff = (KIT / V4_PATCH_FILE).read_bytes().replace(b"\r\n", b"\n").decode("utf-8")
+        v4_sha = hashlib.sha256(v4_diff.encode("utf-8")).hexdigest()
+        if v4_sha != V4_PATCH_SHA256:
+            raise SystemExit(f"V4 patch SHA256 mismatch: {v4_sha} != {V4_PATCH_SHA256}")
+        lines.extend([
+            "v4_patch = Path(target_dir) / '.v4_step1_collapse.patch'",
+            "v4_patch.write_bytes(" + repr(v4_diff) + ".encode('utf-8'))",
+            "subprocess.run(['git', '-c', 'core.autocrlf=false', 'apply', '--check', str(v4_patch)], cwd=target_dir, check=True)",
+            "subprocess.run(['git', '-c', 'core.autocrlf=false', 'apply', str(v4_patch)], cwd=target_dir, check=True)",
+        ])
     inject = "\n".join(lines) + "\n"
     updated = runner_text.replace(anchor, inject + "\n" + anchor, 1)
     compile(updated, "run_script.py", "exec")
-    return updated, sp_sha, sc_sha, v3_sha
+    return updated, sp_sha, sc_sha, v3_sha, v4_sha
 
 
 def _verify_runner(
@@ -395,6 +460,7 @@ def _verify_runner(
     include_speedup: bool,
     include_schedules: bool,
     include_v3: bool,
+    include_v4: bool = False,
 ) -> None:
     raw_zip = base64.b64decode(_extract_bundle_b64(runner_text))
     with tempfile.TemporaryDirectory() as tmp:
@@ -420,11 +486,18 @@ def _verify_runner(
             v3.write_bytes((KIT / V3_PATCH_FILE).read_bytes().replace(b"\r\n", b"\n"))
             subprocess.run(["git", "-c", "core.autocrlf=false", "apply", "--check", str(v3)], cwd=work, check=True)
             subprocess.run(["git", "-c", "core.autocrlf=false", "apply", str(v3)], cwd=work, check=True)
+        if include_v4:
+            v4 = work / ".v4_step1_collapse.patch"
+            v4.write_bytes((KIT / V4_PATCH_FILE).read_bytes().replace(b"\r\n", b"\n"))
+            subprocess.run(["git", "-c", "core.autocrlf=false", "apply", "--check", str(v4)], cwd=work, check=True)
+            subprocess.run(["git", "-c", "core.autocrlf=false", "apply", str(v4)], cwd=work, check=True)
         subprocess.run([sys.executable, "-m", "compileall", "-q", "src/prototail_gcd", "kaggle_train.py"], cwd=work, check=True)
         if include_schedules:
             assert (work / "src/prototail_gcd/schedules.py").is_file()
         if include_v3:
             assert (work / "src/prototail_gcd/v3_fixes.py").is_file()
+        if include_v4:
+            assert (work / "src/prototail_gcd/v4_step1.py").is_file()
 
 
 def main() -> None:
@@ -432,9 +505,10 @@ def main() -> None:
     parser.add_argument(
         "--exp",
         "--v3-mode",
+        "--v4-mode",
         dest="exp",
         default=None,
-        help="V3 root-fix experiment: e1-bacon | e1-proto | e2-part | e3-pseudo",
+        help="Experiment: m1-lpft | m2-full | m2-gated | b-bia | e1-bacon | e1-proto | e2-part | e3-pseudo",
     )
     parser.add_argument(
         "--schedule",
@@ -453,6 +527,17 @@ def main() -> None:
     parser.add_argument("--detach-part-backbone", action="store_true", help="Detach patch_tokens before LatentPartModule (for E2/E3 ablation)")
     parser.add_argument("--consensus-restarts", type=int, default=None, help="Override E3 SS-KMeans consensus restarts (default: 10)")
     parser.add_argument("--consensus-threshold", type=float, default=None, help="Override E3 per-sample consensus threshold (default: 0.8)")
+    # V4 Step-1 optional hyperparameter overrides
+    parser.add_argument("--head-warmup-epochs", type=int, default=None, help="V4 LP-FT epochs freezing Block 11 (default: 5 for M1/M2)")
+    parser.add_argument("--backbone-lr-scale", type=float, default=None, help="V4 LP-FT backbone LR scale after warmup (default: 0.2)")
+    parser.add_argument("--backbone-ramp-epochs", type=int, default=None, help="V4 LP-FT linear ramp epochs (default: 3)")
+    parser.add_argument("--ep0-distill-weight", type=float, default=None, help="V4 ep0 feature distillation weight (default: 1.0 full / 1.5 gated)")
+    parser.add_argument("--gate-sharpness", type=float, default=None, help="V4 M2-gated sigmoid sharpness (default: 12.0)")
+    parser.add_argument("--gate-percentile", type=float, default=None, help="V4 M2-gated D_L percentile for tau_kn (default: 25.0)")
+    parser.add_argument("--use-orth-proj", action="store_true", help="V4 M2 ablation: project ep0 distill onto P_orth(Q_0)")
+    parser.add_argument("--bia-weight", type=float, default=None, help="V4 BIA nuclear-norm loss weight (default: 1.0)")
+    parser.add_argument("--disable-tf32", action=argparse.BooleanOptionalAction, default=None, help="Disable TF32 for T4 <-> A6000 parity (auto-ON for V4)")
+    parser.add_argument("--rank-audit", action=argparse.BooleanOptionalAction, default=None, help="Enable [AUDIT RANK] logging at ep 1,2,5,6 and eval intervals")
     parser.add_argument("--baseline", default="bacon", choices=["bacon"])
     parser.add_argument("--dataset-name", default="imagenet100", choices=["imagenet100", "imagenet-100", "imagenet"])
     parser.add_argument("--imb-ratio", type=int, default=20, choices=[20])
@@ -467,11 +552,16 @@ def main() -> None:
     args = parser.parse_args()
 
     v3_key: str | None = None
+    v4_key: str | None = None
     if args.exp:
         raw_exp = args.exp.strip().lower()
-        v3_key = V3_EXP_ALIASES.get(raw_exp)
-        if v3_key is None:
-            raise SystemExit(f"Unsupported --exp {args.exp!r}. Use e1-bacon | e1-proto | e2-part | e3-pseudo.")
+        v4_key = V4_EXP_ALIASES.get(raw_exp)
+        if v4_key is None:
+            v3_key = V3_EXP_ALIASES.get(raw_exp)
+        if v4_key is None and v3_key is None:
+            raise SystemExit(
+                f"Unsupported --exp {args.exp!r}. Use m1-lpft | m2-full | m2-gated | b-bia | e1-bacon | e1-proto | e2-part | e3-pseudo."
+            )
         if args.schedule and args.schedule.strip().lower() not in ("none", "legacy"):
             raise SystemExit("Cannot combine --exp with --schedule.")
 
@@ -482,10 +572,53 @@ def main() -> None:
 
     disable_teacher = bool(args.no_teacher)
     use_speedup = not args.no_speedup
-    use_schedules_patch = (schedule_name is not None) or (v3_key is not None)
-    use_v3_patch = v3_key is not None
+    use_v4_patch = (
+        (v4_key is not None)
+        or (args.rank_audit is not None)
+        or (args.disable_tf32 is not None)
+    )
+    use_v3_patch = (v3_key is not None) or use_v4_patch
+    use_schedules_patch = (schedule_name is not None) or use_v3_patch
 
-    if v3_key is not None:
+    if v4_key is not None:
+        short_id, prepare_mode, desc, base_flags = V4_EXP_SPECS[v4_key]
+        epochs = int(args.epochs) if args.epochs is not None else 100
+        eval_interval = int(args.eval_interval) if args.eval_interval is not None else 10
+        extra_flags = list(base_flags)
+        if disable_teacher:
+            extra_flags = [f for f in extra_flags if f != "--use-momentum-teacher"]
+            extra_flags.append("--no-use-momentum-teacher")
+        if args.disable_tf32 is False:
+            extra_flags = [f for f in extra_flags if f != "--disable-tf32"]
+            extra_flags.append("--no-disable-tf32")
+        if args.rank_audit is False:
+            extra_flags = [f for f in extra_flags if f != "--rank-audit"]
+            extra_flags.append("--no-rank-audit")
+        extra_flags.extend(["--seed", str(args.seed)])
+        if args.eval_kmeans_restarts is not None:
+            extra_flags.extend(["--eval-kmeans-restarts", str(args.eval_kmeans_restarts)])
+        if args.head_warmup_epochs is not None:
+            extra_flags.extend(["--head-warmup-epochs", str(args.head_warmup_epochs)])
+        if args.backbone_lr_scale is not None:
+            extra_flags.extend(["--backbone-lr-scale", str(args.backbone_lr_scale)])
+        if args.backbone_ramp_epochs is not None:
+            extra_flags.extend(["--backbone-ramp-epochs", str(args.backbone_ramp_epochs)])
+        if args.ep0_distill_weight is not None:
+            extra_flags.extend(["--ep0-distill-weight", str(args.ep0_distill_weight)])
+        if args.gate_sharpness is not None:
+            extra_flags.extend(["--gate-sharpness", str(args.gate_sharpness)])
+        if args.gate_percentile is not None:
+            extra_flags.extend(["--gate-percentile", str(args.gate_percentile)])
+        if args.use_orth_proj:
+            extra_flags.append("--use-orth-proj")
+        if args.bia_weight is not None:
+            extra_flags.extend(["--bia-weight", str(args.bia_weight)])
+        suffix_run = f"_s{args.seed}" + ("_orth" if args.use_orth_proj else "") + ("_nt" if disable_teacher else "")
+        run_name = f"bacon_imagenet100_{v4_key}_imb20_ep{epochs}{suffix_run}"
+        slug_base = f"pt-{short_id}-s{args.seed}" + ("-orth" if args.use_orth_proj else "") + ("-nt" if disable_teacher else "")
+        out_leaf = f"{v4_key}-s{args.seed}" + ("-orth" if args.use_orth_proj else "") + ("-nt" if disable_teacher else "")
+        mode_label = f"v4:{v4_key} — {desc}"
+    elif v3_key is not None:
         short_id, prepare_mode, desc, base_flags = V3_EXP_SPECS[v3_key]
         epochs = int(args.epochs) if args.epochs is not None else 100
         eval_interval = int(args.eval_interval) if args.eval_interval is not None else 10
@@ -493,6 +626,14 @@ def main() -> None:
         if disable_teacher:
             extra_flags = [f for f in extra_flags if f != "--use-momentum-teacher"]
             extra_flags.append("--no-use-momentum-teacher")
+        if args.disable_tf32 is True:
+            extra_flags.append("--disable-tf32")
+        elif args.disable_tf32 is False:
+            extra_flags.append("--no-disable-tf32")
+        if args.rank_audit is True:
+            extra_flags.append("--rank-audit")
+        elif args.rank_audit is False:
+            extra_flags.append("--no-rank-audit")
         extra_flags.extend(["--seed", str(args.seed)])
         if args.detach_part_backbone:
             extra_flags.append("--detach-part-backbone")
@@ -512,7 +653,7 @@ def main() -> None:
         eval_interval = args.eval_interval
         cfg_str = args.config or ("Full" if schedule_name is not None else None)
         if not cfg_str:
-            raise SystemExit("Pass --exp e1-bacon|e1-proto|e2-part|e3-pseudo OR --schedule s1..s6 OR --config ...")
+            raise SystemExit("Pass --exp m1-lpft|m2-full|m2-gated|b-bia|e1-bacon|e1-proto|e2-part|e3-pseudo OR --schedule s1..s6 OR --config ...")
         alias_key = cfg_str.strip().lower().replace(" ", "")
         spec_key = CONFIG_ALIASES.get(alias_key)
         if spec_key is None:
@@ -555,7 +696,7 @@ def main() -> None:
     print(f"[Seed / Epochs / Eval]  seed={args.seed} | epochs={epochs or 200} | eval_interval={eval_interval or 5}")
     print(f"[Clustering]            sklearn_cpu (original KMeans{', 5-restart mean±std' if use_v3_patch else ''})")
     print(f"[Teacher]               {'DISABLED' if disable_teacher else 'ACTIVE (GlobalEMATeacher m0=0.996)'}")
-    print(f"[Patches]               speedup={use_speedup} schedules={use_schedules_patch} v3_fix={use_v3_patch}")
+    print(f"[Patches]               speedup={use_speedup} schedules={use_schedules_patch} v3_fix={use_v3_patch} v4_step1={use_v4_patch}")
 
     cmd = [
         sys.executable, str(KIT / "prepare.py"), prepare_mode,
@@ -576,18 +717,20 @@ def main() -> None:
     )
     if disable_teacher and not use_v3_patch:
         updated_runner = _inject_no_teacher(updated_runner)
-    if use_speedup or use_schedules_patch or use_v3_patch:
-        updated_runner, sp_sha, sc_sha, v3_sha = _inject_patches(
+    if use_speedup or use_schedules_patch or use_v3_patch or use_v4_patch:
+        updated_runner, sp_sha, sc_sha, v3_sha, v4_sha = _inject_patches(
             updated_runner,
             include_speedup=use_speedup,
             include_schedules=use_schedules_patch,
             include_v3=use_v3_patch,
+            include_v4=use_v4_patch,
         )
         _verify_runner(
             updated_runner,
             include_speedup=use_speedup,
             include_schedules=use_schedules_patch,
             include_v3=use_v3_patch,
+            include_v4=use_v4_patch,
         )
         if sp_sha:
             print("Speedup Patch SHA256:  ", sp_sha)
@@ -595,6 +738,8 @@ def main() -> None:
             print("Schedules Patch SHA256:", sc_sha)
         if v3_sha:
             print("V3 PartFix Patch SHA256:", v3_sha)
+        if v4_sha:
+            print("V4 Step1 Patch SHA256:  ", v4_sha)
     runner_path.write_bytes(updated_runner.encode("utf-8"))
     print("Patched Runner SHA256: ", hashlib.sha256(updated_runner.encode("utf-8")).hexdigest())
 
