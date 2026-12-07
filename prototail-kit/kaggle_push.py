@@ -46,13 +46,14 @@ SCHEDULES_PATCH_SHA256 = "18982edaaf2cf480c95b778c81abf7419ed110ef4fb780f478b168
 V3_PATCH_FILE = "v3_part_fix.patch"
 V3_PATCH_SHA256 = "bdd9e4340afbb4b6531a4432da37fee18f1c0b9bec56738d4640c1fc19b01bb5"
 V4_PATCH_FILE = "v4_step1_collapse.patch"
-V4_PATCH_SHA256 = "47f6ab35c8a07a731813961d8f204bdd5361eeb9eac1ac34de9c52d568cd7579"
+V4_PATCH_SHA256 = "1e7a61ff1e1fe01262a6bf1846ff4f9a397821085a038c45870aecfd68e870d7"
 EXPECTED_DIAG_BUNDLE_SHA256 = "3a039869306600f51e8a3a54169e1d2d60980f951bec2210b512f211515b017a"
 
 LF_NORMALIZE_TARGETS = (
     "kaggle_train.py",
     "src/prototail_gcd/baselines/bacon/adapter.py",
     "src/prototail_gcd/baselines/bacon/model.py",
+    "src/prototail_gcd/data/imagenet100.py",
     "src/prototail_gcd/methods/prototail.py",
     "src/prototail_gcd/models/dino_backbone.py",
     "src/prototail_gcd/pseudo/paper_selector.py",

@@ -184,6 +184,107 @@ index 1e8286e..bdf7d81 100644
          classification_model = nn.Sequential(
              model.classification_backbone,
              model.classification_head,
+diff --git a/src/prototail_gcd/data/imagenet100.py b/src/prototail_gcd/data/imagenet100.py
+index 02e0f71..9f00f1a 100644
+--- a/src/prototail_gcd/data/imagenet100.py
++++ b/src/prototail_gcd/data/imagenet100.py
+@@ -103,8 +103,38 @@ def resolve_imagenet100_root(root: Path) -> Path:
+     return root
+ 
+ 
++def _parse_prefix_and_int(filename: str) -> tuple[str, int] | None:
++    """Extract (prefix, integer_id) from names like 'n02869837_7193.JPEG' or 'n02869837_007193.JPEG'."""
++    stem = os.path.splitext(filename)[0]
++    if "_" not in stem:
++        return None
++    prefix, num_str = stem.rsplit("_", 1)
++    if num_str.isdigit():
++        return prefix, int(num_str)
++    return None
++
++
++def _resolve_in_synset_dir(synset_dir: Path, fname: str) -> Path | None:
++    """Resolve an ImageNet-100 image filename inside a synset dir, handling zero-padding and extension case."""
++    direct = synset_dir / fname
++    if direct.is_file():
++        return direct
++    parsed = _parse_prefix_and_int(fname)
++    if parsed is None or not synset_dir.is_dir():
++        return None
++    prefix, num_id = parsed
++    # Fast direct probes for common zero-padding widths & extensions
++    for width in (6, 5, 7, 8, 0):
++        num_part = f"{num_id:0{width}d}" if width > 0 else str(num_id)
++        for ext in (".JPEG", ".jpg", ".jpeg", ".JPG"):
++            cand = synset_dir / f"{prefix}_{num_part}{ext}"
++            if cand.is_file():
++                return cand
++    return None
++
++
+ def resolve_imagenet100_splits(splits_root: Path, image_root: Path) -> tuple[Path, Path]:
+-    """Resolve the train and test split files, choosing between original (.JPEG) and CMC (_000000.jpg)."""
++    """Resolve the train and test split files, choosing between original (.JPEG, padded or unpadded) and CMC (_000000.jpg)."""
+     splits_root = Path(splits_root).expanduser().resolve()
+     candidates = [
+         splits_root,
+@@ -150,7 +180,12 @@ def resolve_imagenet100_splits(splits_root: Path, image_root: Path) -> tuple[Pat
+         elif standard_train.is_file():
+             with open(standard_train, "r", encoding="utf-8") as f:
+                 first_std_rel = f.readline().split()[0]
+-            if not (image_root / first_std_rel).is_file():
++            std_parts = first_std_rel.replace("\\", "/").strip("/").split("/")
++            std_exists = (image_root / first_std_rel).is_file()
++            if not std_exists and len(std_parts) >= 3:
++                syn_dir = image_root / std_parts[0] / std_parts[1]
++                std_exists = _resolve_in_synset_dir(syn_dir, std_parts[2]) is not None
++            if not std_exists:
+                 use_cmc = True
+ 
+     if use_cmc and cmc_train.is_file():
+@@ -236,6 +271,21 @@ class _ImageNet100RawDataset(Dataset):
+                             if syn.is_dir() and (sub, syn.name) not in self.synset_map:
+                                 self.synset_map[(sub, syn.name)] = syn
+ 
++        # Lazy per-synset (prefix, int_id) -> full path index for O(1) zero-padding resolution
++        synset_id_index: dict[tuple[str, str], dict[tuple[str, int], str]] = {}
++
++        def _get_synset_index(key: tuple[str, str], sdir: Path) -> dict[tuple[str, int], str]:
++            if key not in synset_id_index:
++                idx_map: dict[tuple[str, int], str] = {}
++                if sdir.is_dir():
++                    for entry in sdir.iterdir():
++                        if entry.is_file():
++                            parsed_e = _parse_prefix_and_int(entry.name)
++                            if parsed_e is not None and parsed_e not in idx_map:
++                                idx_map[parsed_e] = str(entry)
++                synset_id_index[key] = idx_map
++            return synset_id_index[key]
++
+         with open(txt_path, "r", encoding="utf-8") as f:
+             for line in f:
+                 parts = line.strip().split()
+@@ -249,10 +299,16 @@ class _ImageNet100RawDataset(Dataset):
+                     p_parts = norm_rel.split("/")
+                     if len(p_parts) >= 3:
+                         sub_name, syn_name, fname = p_parts[0], p_parts[1], p_parts[2]
+-                        if (sub_name, syn_name) in self.synset_map:
+-                            cand = os.path.join(self.synset_map[(sub_name, syn_name)], fname)
+-                            if os.path.isfile(cand):
+-                                full_path = cand
++                        syn_dir = self.synset_map.get((sub_name, syn_name), self.root / sub_name / syn_name)
++                        cand = os.path.join(syn_dir, fname)
++                        if os.path.isfile(cand):
++                            full_path = cand
++                        else:
++                            parsed = _parse_prefix_and_int(fname)
++                            if parsed is not None:
++                                hit = _get_synset_index((sub_name, syn_name), syn_dir).get(parsed)
++                                if hit is not None:
++                                    full_path = hit
+                 self.img_paths.append(full_path)
+                 self.targets.append(target)
+ 
 diff --git a/src/prototail_gcd/train.py b/src/prototail_gcd/train.py
 index aa7ad91..9b03734 100644
 --- a/src/prototail_gcd/train.py
