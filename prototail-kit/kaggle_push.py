@@ -46,7 +46,7 @@ SCHEDULES_PATCH_SHA256 = "18982edaaf2cf480c95b778c81abf7419ed110ef4fb780f478b168
 V3_PATCH_FILE = "v3_part_fix.patch"
 V3_PATCH_SHA256 = "bdd9e4340afbb4b6531a4432da37fee18f1c0b9bec56738d4640c1fc19b01bb5"
 V4_PATCH_FILE = "v4_step1_collapse.patch"
-V4_PATCH_SHA256 = "80b5518b7b4e0c852febd4f6d71f9bfeda4baf0beaa6ef4251343dd2f0677e5e"
+V4_PATCH_SHA256 = "c5328dea592467693feb3ad0bf387787457c6aa2580eeeff4efa3915da17c48c"
 EXPECTED_DIAG_BUNDLE_SHA256 = "3a039869306600f51e8a3a54169e1d2d60980f951bec2210b512f211515b017a"
 
 LF_NORMALIZE_TARGETS = (
@@ -533,6 +533,7 @@ def main() -> None:
     parser.add_argument("--backbone-lr-scale", type=float, default=None, help="V4 LP-FT backbone LR scale after warmup (default: 0.2)")
     parser.add_argument("--backbone-ramp-epochs", type=int, default=None, help="V4 LP-FT linear ramp epochs (default: 3)")
     parser.add_argument("--ep0-distill-weight", type=float, default=None, help="V4 ep0 feature distillation weight (default: 1.0 full / 1.5 gated)")
+    parser.add_argument("--ep0-distill-weight-cl", type=float, default=None, help="V4 optional separate ep0 distill weight for contrastive (cl) branch")
     parser.add_argument("--gate-sharpness", type=float, default=None, help="V4 M2-gated sigmoid sharpness (default: 12.0)")
     parser.add_argument("--gate-percentile", type=float, default=None, help="V4 M2-gated D_L percentile for tau_kn (default: 25.0)")
     parser.add_argument("--use-orth-proj", action="store_true", help="V4 M2 ablation: project ep0 distill onto P_orth(Q_0)")
@@ -606,6 +607,8 @@ def main() -> None:
             extra_flags.extend(["--backbone-ramp-epochs", str(args.backbone_ramp_epochs)])
         if args.ep0_distill_weight is not None:
             extra_flags.extend(["--ep0-distill-weight", str(args.ep0_distill_weight)])
+        if args.ep0_distill_weight_cl is not None:
+            extra_flags.extend(["--ep0-distill-weight-cl", str(args.ep0_distill_weight_cl)])
         if args.gate_sharpness is not None:
             extra_flags.extend(["--gate-sharpness", str(args.gate_sharpness)])
         if args.gate_percentile is not None:

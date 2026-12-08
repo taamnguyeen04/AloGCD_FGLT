@@ -304,6 +304,7 @@ def main() -> None:
     parser.add_argument("--backbone-lr-scale", type=float, default=None)
     parser.add_argument("--backbone-ramp-epochs", type=int, default=None)
     parser.add_argument("--ep0-distill-weight", type=float, default=None)
+    parser.add_argument("--ep0-distill-weight-cl", type=float, default=None)
     parser.add_argument("--gate-sharpness", type=float, default=None)
     parser.add_argument("--gate-percentile", type=float, default=None)
     parser.add_argument("--use-orth-proj", action="store_true")
@@ -430,6 +431,8 @@ def main() -> None:
         cmd.extend(["--backbone-ramp-epochs", str(args.backbone_ramp_epochs)])
     if args.ep0_distill_weight is not None:
         cmd.extend(["--ep0-distill-weight", str(args.ep0_distill_weight)])
+    if args.ep0_distill_weight_cl is not None:
+        cmd.extend(["--ep0-distill-weight-cl", str(args.ep0_distill_weight_cl)])
     if args.gate_sharpness is not None:
         cmd.extend(["--gate-sharpness", str(args.gate_sharpness)])
     if args.gate_percentile is not None:

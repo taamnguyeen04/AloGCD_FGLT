@@ -1,8 +1,8 @@
 diff --git a/kaggle_train.py b/kaggle_train.py
-index 8b9bb15..45c8268 100644
+index 8b9bb15..70d6598 100644
 --- a/kaggle_train.py
 +++ b/kaggle_train.py
-@@ -485,6 +485,17 @@ def main() -> None:
+@@ -485,6 +485,18 @@ def main() -> None:
          default=None,
          help="Per-sample consensus threshold for E3 (default 0.8)",
      )
@@ -11,6 +11,7 @@ index 8b9bb15..45c8268 100644
 +    parser.add_argument("--backbone-lr-scale", type=float, default=None, help="Backbone LR multiplier after LP-FT warmup")
 +    parser.add_argument("--backbone-ramp-epochs", type=int, default=None, help="Linear ramp epochs when unfreezing Block 11")
 +    parser.add_argument("--ep0-distill-weight", type=float, default=None, help="Weight for ep0 feature distillation")
++    parser.add_argument("--ep0-distill-weight-cl", type=float, default=None, help="Optional separate ep0 distill weight for contrastive (cl) branch")
 +    parser.add_argument("--gate-sharpness", type=float, default=None, help="Sigmoid sharpness for M2-gated gate")
 +    parser.add_argument("--gate-percentile", type=float, default=None, help="D_L percentile for M2-gated tau_kn")
 +    parser.add_argument("--use-orth-proj", action="store_true", default=False, help="Project ep0 distillation onto P_orth(Q_0)")
@@ -20,7 +21,7 @@ index 8b9bb15..45c8268 100644
      parser.add_argument(
          "--use-momentum-teacher",
          "--use_momentum_teacher",
-@@ -667,6 +678,32 @@ def main() -> None:
+@@ -667,6 +679,34 @@ def main() -> None:
          cmd.extend(["--consensus-restarts", str(args.consensus_restarts)])
      if getattr(args, "consensus_threshold", None) is not None:
          cmd.extend(["--consensus-threshold", str(args.consensus_threshold)])
@@ -34,6 +35,8 @@ index 8b9bb15..45c8268 100644
 +        cmd.extend(["--backbone-ramp-epochs", str(args.backbone_ramp_epochs)])
 +    if getattr(args, "ep0_distill_weight", None) is not None:
 +        cmd.extend(["--ep0-distill-weight", str(args.ep0_distill_weight)])
++    if getattr(args, "ep0_distill_weight_cl", None) is not None:
++        cmd.extend(["--ep0-distill-weight-cl", str(args.ep0_distill_weight_cl)])
 +    if getattr(args, "gate_sharpness", None) is not None:
 +        cmd.extend(["--gate-sharpness", str(args.gate_sharpness)])
 +    if getattr(args, "gate_percentile", None) is not None:
@@ -54,7 +57,7 @@ index 8b9bb15..45c8268 100644
          cmd.append("--use-momentum-teacher")
      elif getattr(args, "use_momentum_teacher", None) is False:
 diff --git a/src/prototail_gcd/baselines/bacon/adapter.py b/src/prototail_gcd/baselines/bacon/adapter.py
-index 1e8286e..bdf7d81 100644
+index 1e8286e..4894efc 100644
 --- a/src/prototail_gcd/baselines/bacon/adapter.py
 +++ b/src/prototail_gcd/baselines/bacon/adapter.py
 @@ -281,7 +281,9 @@ class BaConAdapter:
@@ -68,7 +71,7 @@ index 1e8286e..bdf7d81 100644
              inline_mode = "off"
          elif schedule_spec is not None:
              inline_mode = schedule_spec.inline_pseudo_mode
-@@ -402,6 +404,79 @@ class BaConAdapter:
+@@ -402,6 +404,80 @@ class BaConAdapter:
                      )
                      classification_objective = classification_objective + pseudo_weight * pseudo_loss
  
@@ -87,13 +90,14 @@ index 1e8286e..bdf7d81 100644
 +            ce_global = output.branches["classification"].global_features
 +            v4_head_warm = int(context.get("v4_head_warmup_epochs", v4_spec.head_warmup_epochs))
 +            v4_distill_w = float(context.get("v4_ep0_distill_weight", v4_spec.ep0_distill_weight))
++            v4_distill_w_cl = float(context.get("v4_ep0_distill_weight_cl", v4_distill_w))
 +            v4_bia_w = float(context.get("v4_bia_weight", v4_spec.bia_weight))
 +            bb_active = epoch >= v4_head_warm
 +
 +            if (
 +                bb_active
 +                and v4_spec.ep0_distill_mode in ("full", "gated")
-+                and v4_distill_w > 0.0
++                and (v4_distill_w > 0.0 or v4_distill_w_cl > 0.0)
 +                and context.get("ep0_features") is not None
 +            ):
 +                ep0_feats = context["ep0_features"]
@@ -130,7 +134,7 @@ index 1e8286e..bdf7d81 100644
 +                    sample_weights=sample_weights,
 +                    known_basis_q=basis_q,
 +                )
-+                contrastive_objective = contrastive_objective + v4_distill_w * ep0_cl
++                contrastive_objective = contrastive_objective + v4_distill_w_cl * ep0_cl
 +                classification_objective = classification_objective + v4_distill_w * ep0_ce
 +                v4_extra_metrics["ep0_distill_cl"] = ep0_cl
 +                v4_extra_metrics["ep0_distill_ce"] = ep0_ce
@@ -148,7 +152,7 @@ index 1e8286e..bdf7d81 100644
          return {
              "total": classification_objective + contrastive_objective,
              "loss_ce": classification_objective,
-@@ -421,6 +496,7 @@ class BaConAdapter:
+@@ -421,6 +497,7 @@ class BaConAdapter:
              "pseudo": pseudo_loss,
              "classification_objective": classification_objective,
              "contrastive_objective": contrastive_objective,
@@ -156,7 +160,7 @@ index 1e8286e..bdf7d81 100644
          }
  
      def optimizer_groups(
-@@ -428,6 +504,27 @@ class BaConAdapter:
+@@ -428,6 +505,27 @@ class BaConAdapter:
          model: BaConNetwork,
          config: Mapping[str, Any],
      ) -> Mapping[str, Sequence[Mapping[str, Any]]]:
@@ -309,10 +313,10 @@ index 02e0f71..e414e34 100644
                  self.targets.append(target)
  
 diff --git a/src/prototail_gcd/train.py b/src/prototail_gcd/train.py
-index aa7ad91..9b03734 100644
+index aa7ad91..5aab66d 100644
 --- a/src/prototail_gcd/train.py
 +++ b/src/prototail_gcd/train.py
-@@ -509,6 +509,32 @@ def main(allowed_baseline: str | None = None) -> None:
+@@ -509,6 +509,33 @@ def main(allowed_baseline: str | None = None) -> None:
          default=None,
          help="Override per-sample consensus agreement threshold for E3 (default 0.8)",
      )
@@ -326,6 +330,7 @@ index aa7ad91..9b03734 100644
 +    parser.add_argument("--backbone-lr-scale", type=float, default=None, help="Backbone LR multiplier after LP-FT warmup")
 +    parser.add_argument("--backbone-ramp-epochs", type=int, default=None, help="Linear ramp epochs when unfreezing Block 11")
 +    parser.add_argument("--ep0-distill-weight", type=float, default=None, help="Weight for ep0 feature distillation (M2-full / M2-gated)")
++    parser.add_argument("--ep0-distill-weight-cl", type=float, default=None, help="Optional separate ep0 distill weight for contrastive (cl) branch (defaults to --ep0-distill-weight)")
 +    parser.add_argument("--gate-sharpness", type=float, default=None, help="Sigmoid sharpness for M2-gated Known-distance gate")
 +    parser.add_argument("--gate-percentile", type=float, default=None, help="D_L cross-validated percentile for M2-gated tau_kn")
 +    parser.add_argument("--use-orth-proj", action="store_true", default=False, help="Project ep0 distillation onto P_orth(Q_0) (ablation)")
@@ -345,7 +350,7 @@ index aa7ad91..9b03734 100644
      arguments, _ = parser.parse_known_args()
  
      config = load_experiment(arguments.config)
-@@ -545,9 +571,16 @@ def main(allowed_baseline: str | None = None) -> None:
+@@ -545,9 +572,16 @@ def main(allowed_baseline: str | None = None) -> None:
          run_consensus_cluster_pseudo_round,
          ss_kmeans_init_prototypes,
      )
@@ -364,7 +369,7 @@ index aa7ad91..9b03734 100644
  
      use_parts = bool(arguments.use_parts)
      ablate_capacity = bool(arguments.ablate_adaptive_capacity)
-@@ -557,7 +590,12 @@ def main(allowed_baseline: str | None = None) -> None:
+@@ -557,7 +591,12 @@ def main(allowed_baseline: str | None = None) -> None:
      method_config = config.get("method", {})
      if not isinstance(method_config, dict):
          raise ValueError("method configuration must be a mapping")
@@ -378,7 +383,7 @@ index aa7ad91..9b03734 100644
          use_parts = bool(v3_spec.enable_prototail)
          method_config["enabled"] = bool(v3_spec.enable_prototail)
          enable_pseudo = False
-@@ -602,6 +640,15 @@ def main(allowed_baseline: str | None = None) -> None:
+@@ -602,6 +641,15 @@ def main(allowed_baseline: str | None = None) -> None:
      np.random.seed(seed)
      if torch.cuda.is_available():
          torch.cuda.manual_seed_all(seed)
@@ -394,7 +399,7 @@ index aa7ad91..9b03734 100644
      device = torch.device(
          arguments.device or ("cuda" if torch.cuda.is_available() else "cpu")
      )
-@@ -649,6 +696,26 @@ def main(allowed_baseline: str | None = None) -> None:
+@@ -649,6 +697,28 @@ def main(allowed_baseline: str | None = None) -> None:
      if arguments.pseudo_confidence is not None:
          baseline_config["pseudo_confidence"] = arguments.pseudo_confidence
  
@@ -402,6 +407,7 @@ index aa7ad91..9b03734 100644
 +    v4_bb_lr_scale = 1.0
 +    v4_bb_ramp = 1
 +    v4_distill_w = 0.0
++    v4_distill_w_cl = 0.0
 +    v4_gate_sharp = 12.0
 +    v4_gate_pct = 25.0
 +    v4_use_orth = False
@@ -411,6 +417,7 @@ index aa7ad91..9b03734 100644
 +        v4_bb_lr_scale = float(arguments.backbone_lr_scale) if arguments.backbone_lr_scale is not None else float(v4_spec.backbone_lr_scale)
 +        v4_bb_ramp = int(arguments.backbone_ramp_epochs) if arguments.backbone_ramp_epochs is not None else int(v4_spec.backbone_ramp_epochs)
 +        v4_distill_w = float(arguments.ep0_distill_weight) if arguments.ep0_distill_weight is not None else float(v4_spec.ep0_distill_weight)
++        v4_distill_w_cl = float(arguments.ep0_distill_weight_cl) if arguments.ep0_distill_weight_cl is not None else v4_distill_w
 +        v4_gate_sharp = float(arguments.gate_sharpness) if arguments.gate_sharpness is not None else float(v4_spec.gate_sharpness)
 +        v4_gate_pct = float(arguments.gate_percentile) if arguments.gate_percentile is not None else float(v4_spec.gate_percentile)
 +        v4_use_orth = bool(arguments.use_orth_proj or v4_spec.use_orth_proj)
@@ -421,7 +428,7 @@ index aa7ad91..9b03734 100644
      model = baseline.build_model(
          config["model"],
          baseline_config,
-@@ -672,6 +739,32 @@ def main(allowed_baseline: str | None = None) -> None:
+@@ -672,6 +742,32 @@ def main(allowed_baseline: str | None = None) -> None:
              backbone_spec(str(config["model"]["backbone"]))["feature_dim"],
          )
      model = model.to(device)
@@ -454,7 +461,7 @@ index aa7ad91..9b03734 100644
      optimization = config["optimization"]
      optimizers = _build_optimizers(
          model,
-@@ -738,6 +831,27 @@ def main(allowed_baseline: str | None = None) -> None:
+@@ -738,6 +834,28 @@ def main(allowed_baseline: str | None = None) -> None:
          context["baseline_supervised_weight"] = float(baseline_config.get("supervised_weight", 0.35))
          context["baseline_distribution_loss_weight"] = float(baseline_config.get("distribution_loss_weight", 1.0))
          context["baseline_distribution_power"] = float(baseline_config.get("distribution_power", 1.1))
@@ -464,6 +471,7 @@ index aa7ad91..9b03734 100644
 +        context["v4_backbone_lr_scale"] = v4_bb_lr_scale
 +        context["v4_backbone_ramp_epochs"] = v4_bb_ramp
 +        context["v4_ep0_distill_weight"] = v4_distill_w
++        context["v4_ep0_distill_weight_cl"] = v4_distill_w_cl
 +        context["v4_gate_sharpness"] = v4_gate_sharp
 +        context["v4_gate_percentile"] = v4_gate_pct
 +        context["v4_use_orth_proj"] = v4_use_orth
@@ -482,7 +490,7 @@ index aa7ad91..9b03734 100644
      # Auto-enable gate warm-start for tail-aware configurations (Prototype_Tailaware, Full)
      is_tailaware = method_enabled and not ablate_capacity and not (v3_spec is not None and v3_spec.fixed_capacity_gates)
      auto_warm_start = is_tailaware and not getattr(arguments, "no_gate_warm_start", False)
-@@ -780,7 +894,7 @@ def main(allowed_baseline: str | None = None) -> None:
+@@ -780,7 +898,7 @@ def main(allowed_baseline: str | None = None) -> None:
              arguments.use_momentum_teacher is None
              and bool(
                  baseline_config.get("use_momentum_teacher", False)
@@ -491,7 +499,7 @@ index aa7ad91..9b03734 100644
                  or (detected_config.startswith("Full") and teacher_default)
              )
          )
-@@ -833,7 +947,19 @@ def main(allowed_baseline: str | None = None) -> None:
+@@ -833,7 +951,19 @@ def main(allowed_baseline: str | None = None) -> None:
      ot_assigner = None
      cluster_store = None
      selector_end_epoch = int(arguments.selector_end_epoch) if arguments.selector_end_epoch is not None else 120
@@ -504,7 +512,7 @@ index aa7ad91..9b03734 100644
 +            f"  LP-FT: head_warmup={v4_head_warm} ep | bb_lr_scale={v4_bb_lr_scale} | ramp={v4_bb_ramp} ep"
 +        )
 +        print(
-+            f"  ep0_distill: mode={v4_spec.ep0_distill_mode} w={v4_distill_w} orth={v4_use_orth} "
++            f"  ep0_distill: mode={v4_spec.ep0_distill_mode} w_ce={v4_distill_w} w_cl={v4_distill_w_cl} orth={v4_use_orth} "
 +            f"(sharp={v4_gate_sharp}, p={v4_gate_pct}) | BIA w={v4_bia_w}"
 +        )
 +        print("=" * 68, flush=True)
@@ -512,7 +520,7 @@ index aa7ad91..9b03734 100644
          selector = None
          cons_restarts = (
              int(arguments.consensus_restarts)
-@@ -950,14 +1076,18 @@ def main(allowed_baseline: str | None = None) -> None:
+@@ -950,14 +1080,18 @@ def main(allowed_baseline: str | None = None) -> None:
      empty_metric_val = -1.0
      use_fp16_flag = bool(arguments.fp16 and device.type == "cuda")
      schedule_auditor = None
@@ -535,7 +543,7 @@ index aa7ad91..9b03734 100644
              ),
              dataset=dataset,
              model=model,
-@@ -969,7 +1099,11 @@ def main(allowed_baseline: str | None = None) -> None:
+@@ -969,7 +1103,11 @@ def main(allowed_baseline: str | None = None) -> None:
      eval_kmeans_restarts = (
          int(arguments.eval_kmeans_restarts)
          if getattr(arguments, "eval_kmeans_restarts", None) is not None
@@ -548,7 +556,7 @@ index aa7ad91..9b03734 100644
      )
      v3_ref_novel_centroids: torch.Tensor | None = None
      v3_consensus_history: list[dict[str, Any]] = []
-@@ -1187,6 +1321,30 @@ def main(allowed_baseline: str | None = None) -> None:
+@@ -1187,6 +1325,30 @@ def main(allowed_baseline: str | None = None) -> None:
                              flush=True,
                          )
                      schedule_auditor.log_timing(epoch + 1, t_train, t_sel, t_eval)
@@ -579,7 +587,7 @@ index aa7ad91..9b03734 100644
              serialized_record = json.dumps(record, sort_keys=True, allow_nan=False)
              print(serialized_record, flush=True)
              metrics_file.write(serialized_record + "\n")
-@@ -1319,7 +1477,24 @@ def main(allowed_baseline: str | None = None) -> None:
+@@ -1319,7 +1481,25 @@ def main(allowed_baseline: str | None = None) -> None:
      }
      if schedule_auditor is not None:
          summary_data["schedule_audit"] = schedule_auditor.build_summary_extra()
@@ -592,6 +600,7 @@ index aa7ad91..9b03734 100644
 +            "backbone_ramp_epochs": v4_bb_ramp,
 +            "ep0_distill_mode": v4_spec.ep0_distill_mode,
 +            "ep0_distill_weight": v4_distill_w,
++            "ep0_distill_weight_cl": v4_distill_w_cl,
 +            "gate_sharpness": v4_gate_sharp,
 +            "gate_percentile": v4_gate_pct,
 +            "use_orth_proj": v4_use_orth,
