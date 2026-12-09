@@ -27,6 +27,7 @@ import base64
 import hashlib
 import io
 import json
+import os
 import re
 import subprocess
 import sys
@@ -211,6 +212,95 @@ def _slug_ok(slug: str) -> bool:
     return bool(re.fullmatch(r"[a-z0-9]+(?:-[a-z0-9]+)*", slug)) and len(slug) <= 50
 
 
+def detect_kaggle_username(cli_override: str | None = None) -> str:
+    """Same resolution order as prototail-kit/kaggle_push.py."""
+    if cli_override:
+        return cli_override.strip().lower()
+    for env_var in ("KAGGLE_USERNAME", "KAGGLE_USER_NAME", "KAGGLE_USER"):
+        value = os.environ.get(env_var)
+        if value:
+            return value.strip().lower()
+    try:
+        import kaggle
+
+        cfg = getattr(kaggle.api, "config_values", {}) or {}
+        username = cfg.get("username")
+        if username:
+            return str(username).strip().lower()
+    except Exception:
+        pass
+    kaggle_json = Path.home() / ".kaggle" / "kaggle.json"
+    if kaggle_json.is_file():
+        try:
+            data = json.loads(kaggle_json.read_text(encoding="utf-8"))
+            if data.get("username"):
+                return str(data["username"]).strip().lower()
+        except Exception:
+            pass
+    raise SystemExit(
+        "Could not detect the Kaggle username. Sign in with the Kaggle CLI "
+        "(or create ~/.kaggle/kaggle.json), or pass --owner <username>."
+    )
+
+
+# ---------------------------------------------------------------------------
+# Waves ("đợt"): each entry is (exp, dataset, seed, tag-suffix). Ordered so a
+# wave can be evaluated before the next one is launched, following the spec's
+# gates: docx A-E first (does Prototype transfer the insights at all?), then
+# the ImageNet matrix (gate G2/G3), then CUB + SimGCD only if G2 passes.
+# ---------------------------------------------------------------------------
+BATCHES: dict[str, dict[str, object]] = {
+    "0-prep": {
+        "title": "Wave 0 - prep: ep0 frozen reference (pipeline sanity + offline M3 anchor)",
+        "runs": [
+            ("ep0", "in100", 0, "ep0"),
+            ("ep0", "cub", 0, "ep0"),
+        ],
+        "gate": "All runs finish; features_ep0.npz is produced for both datasets.",
+    },
+    "1-docx": {
+        "title": "Wave 1 - docx A-E (5 original notebooks): does Prototype transfer EMA/LP-FT insights?",
+        "runs": [
+            ("r2-p0", "in100", 0, "doca"),
+            ("m1-p0", "in100", 0, "docb"),
+            ("c", "in100", 0, "docc"),
+            ("d", "in100", 0, "docd"),
+            ("m1", "in100", 0, "doce200"),
+        ],
+        "overrides": {"doce200": {"epochs": 200}},
+        "gate": "A vs #2 (84.48), B vs #3 (87.20), C vs #1 (82.42), D vs C, D vs B, E vs #3.",
+    },
+    "2-in100": {
+        "title": "Wave 2 - spec wave-1 on ImageNet-100-LT (gates G2/G3): do P0/TA/CA hold up?",
+        "runs": [
+            ("m1-p0", "in100", 0, "w1"),
+            ("r1-p0-ta-ca", "in100", 0, "w1"),
+            ("m2-p0-ta-ca", "in100", 0, "w1"),
+            ("hw", "in100", 0, "w1"),
+            ("r1-p0-ta", "in100", 0, "w1"),
+            ("m2", "in100", 1, "w1"),
+            ("m2", "in100", 2, "w1"),
+        ],
+        "gate": "Primary = window_means.test.km_multi_all_mean. If P0+TA+CA does not beat the same-recipe baseline, stop before Wave 3.",
+    },
+    "3-cub": {
+        "title": "Wave 3 - spec wave-1 on CUB-LT (only if G2 passes)",
+        "runs": [
+            ("r1", "cub", 0, "w1"),
+            ("r2", "cub", 0, "w1"),
+            ("hw", "cub", 0, "w1"),
+            ("m1", "cub", 0, "w1"),
+            ("m2", "cub", 0, "w1"),
+            ("p0", "cub", 0, "w1"),
+            ("r1-p0-ta-ca", "cub", 0, "w1"),
+            ("m1-p0", "cub", 0, "w1"),
+            ("m2-p0-ta-ca", "cub", 0, "w1"),
+        ],
+        "gate": "Same window-mean criterion. SimGCD is a separate smoke run afterwards.",
+    },
+}
+
+# `r1-p0-ta` is spelled out rather than aliased because the docx C row uses it.
 def expand_matrix():
     rows = []
     for slug, desc, dataset, flags in WAVE1:
@@ -234,10 +324,16 @@ EXP_SPECS: dict[str, tuple[list[str], str]] = {
     "m1": (["--recipe", "m1"], "M1: R2 + LP-FT (backbone LR scale 0.2)"),
     "m2": (["--recipe", "m2"], "M2: M1 + gated ep0 distillation (cl005 config)"),
     "p0": (["--recipe", "r1", "--proto", "p0"], "R1 + original Prototype (P0)"),
+    "r2-p0": (["--recipe", "r2", "--proto", "p0"], "docx A: R2 (EMA teacher) + P0"),
     "m1-p0": (["--recipe", "m1", "--proto", "p0"], "docx B: M1 + P0"),
     "m2-p0": (["--recipe", "m2", "--proto", "p0"], "M2 + P0"),
     "c": (["--recipe", "c"], "docx C: R1 + P0 + Temporal Assignment"),
+    "r1-p0-ta": (
+        ["--recipe", "r1", "--proto", "p0", "--proto-ta"],
+        "docx C: R1 + P0 + Temporal Assignment (no CA)",
+    ),
     "d": (["--recipe", "d"], "docx D: R1 + P0 + TA + Controlled Adaptation"),
+    "r1-p0-ta-ca": (["--recipe", "d"], "docx D: R1 + P0 + TA + CA"),
     "m2-p0-ta-ca": (
         ["--recipe", "m2", "--proto", "p0", "--proto-ta", "--proto-ca"],
         "M2 + P0 + TA + CA",
@@ -274,42 +370,79 @@ def _resolve_exp(raw: str) -> str:
     return key
 
 
-def build_exp(args) -> Path:
-    key = _resolve_exp(args.exp)
+def _build_one(
+    *,
+    owner: str,
+    exp_key: str,
+    dataset: str,
+    seed: int,
+    tag: str,
+    epochs: int,
+    out_dir: Path,
+    private: bool,
+    bundle_b64: str,
+    bundle_sha: str,
+) -> Path:
+    key = _resolve_exp(exp_key)
     flags, desc = EXP_SPECS[key]
-    dataset = args.dataset
     common = IN100_COMMON if dataset == "in100" else CUB_COMMON
-    run_flags = list(common) + ["--seed", str(args.seed)] + list(flags)
-
-    tag = args.tag or datetime.now(timezone.utc).strftime("%Y%m%d-%H%M%S")
-    slug = f"pt-{key}-{dataset}-s{args.seed}-{tag}"
+    run_flags = list(common) + ["--seed", str(seed)] + list(flags)
+    slug = f"pt-{key}-{dataset}-s{seed}-{tag}"
     if not _slug_ok(slug):
         raise SystemExit(
             f"invalid slug {slug!r} (lowercase/digits/dashes, max 50 chars); use a shorter --tag"
         )
-
-    bundle = _bundle_bytes()
-    bundle_sha = hashlib.sha256(bundle).hexdigest()
-    bundle_b64 = base64.b64encode(bundle).decode("ascii")
-    runner = _runner(bundle_b64, slug.replace("-", "_"), run_flags, str(args.epochs), "10")
+    runner = _runner(bundle_b64, slug.replace("-", "_"), run_flags, str(epochs), "10")
     compile(runner, f"{slug}/run_script.py", "exec")
-
-    out_dir = args.out or Path("build") / slug
-    kernel = _write_kernel(out_dir, args.owner, slug, runner, args.private)
-
+    kernel = _write_kernel(out_dir, owner, slug, runner, private)
     print(f"[Exp]         {key} — {desc}")
-    print(f"[Dataset]     {dataset} (imb_ratio=20, epochs={args.epochs}, eval_interval=10)")
-    print(f"[Seed]        {args.seed}")
+    print(f"[Dataset]     {dataset} (epochs={epochs}, seed={seed})")
     print(f"[Bundle]      {bundle_sha}")
-    print(f"[Run flags]   {' '.join(run_flags)}")
-    print(f"[Destination] {args.owner}/{slug}")
-    print(f"[Directory]   {kernel}")
+    print(f"[Destination] {owner}/{slug}")
     return kernel
+
+
+def build_exp(args, bundle: bytes) -> Path:
+    tag = args.tag or datetime.now(timezone.utc).strftime("%Y%m%d-%H%M%S")
+    out_dir = args.out or Path("build") / f"pt-{_resolve_exp(args.exp)}-{args.dataset}-s{args.seed}-{tag}"
+    return _build_one(
+        owner=args.owner,
+        exp_key=args.exp,
+        dataset=args.dataset,
+        seed=args.seed,
+        tag=tag,
+        epochs=args.epochs,
+        out_dir=out_dir,
+        private=args.private,
+        bundle_b64=base64.b64encode(bundle).decode("ascii"),
+        bundle_sha=hashlib.sha256(bundle).hexdigest(),
+    )
+
+
+def print_commands(batch_name: str, owner: str | None) -> None:
+    """Print copy-paste commands for one wave, without needing a Kaggle login."""
+    batch = BATCHES[batch_name]
+    print(f"\n# {batch['title']}")
+    print(f"# Gate: {batch['gate']}")
+    if owner:
+        print(f"# Account: {owner}")
+    else:
+        print("# Account: auto-detected from ~/.kaggle/kaggle.json at push time")
+    print("# Run from .worktrees/ijcai-v5\n")
+    overrides = batch.get("overrides", {}) or {}
+    for exp_key, dataset, seed, tag in batch["runs"]:
+        extra = overrides.get(tag, {})
+        epochs = extra.get("epochs", 100)
+        extra_flag = f" --epochs {epochs}" if epochs != 100 else ""
+        print(
+            f"python tools/kaggle_wave1.py --exp {exp_key} --dataset {dataset} "
+            f"--seed {seed} --tag {tag}{extra_flag}"
+        )
 
 
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--owner", help="Kaggle username (required unless --list)")
+    parser.add_argument("--owner", help="Kaggle username (default: auto-detect from ~/.kaggle/kaggle.json)")
     parser.add_argument("--out", type=Path, default=None)
     parser.add_argument("--private", action="store_true", help="Keep kernels private")
     parser.add_argument("--push", action="store_true", help="Run `kaggle kernels push` for each kernel")
@@ -321,15 +454,63 @@ def main() -> None:
     parser.add_argument("--tag", default=None, help="Slug suffix (default: UTC timestamp)")
     parser.add_argument("--dataset", choices=["in100", "cub"], default="in100")
     parser.add_argument("--epochs", type=int, default=100)
+    # --- waves ---
+    parser.add_argument("--batch", choices=sorted(BATCHES), default=None,
+                        help="Build every kernel of one wave")
+    parser.add_argument("--print-commands", action="store_true",
+                        help="With --batch: print the commands instead of building")
+    parser.add_argument("--list-batches", action="store_true", help="Show the wave plan and exit")
     args = parser.parse_args()
 
+    if args.list_batches:
+        for name, batch in BATCHES.items():
+            print(f"\n{name}: {batch['title']}")
+            print(f"  gate: {batch['gate']}")
+            for exp_key, dataset, seed, tag in batch["runs"]:
+                print(f"    - {exp_key} ({dataset}, seed {seed}, tag {tag})")
+        return
+
+    if args.print_commands:
+        names = [args.batch] if args.batch else sorted(BATCHES)
+        for name in names:
+            print_commands(name, args.owner)
+        return
+
+    if args.batch:
+        owner = detect_kaggle_username(args.owner)
+        batch = BATCHES[args.batch]
+        bundle = _bundle_bytes()
+        bundle_b64 = base64.b64encode(bundle).decode("ascii")
+        bundle_sha = hashlib.sha256(bundle).hexdigest()
+        overrides = batch.get("overrides", {}) or {}
+        out_root = args.out or Path("build")
+        kernels = []
+        print(f"[Batch] {args.batch}: {batch['title']}")
+        for exp_key, dataset, seed, tag in batch["runs"]:
+            epochs = overrides.get(tag, {}).get("epochs", 100)
+            kernels.append(
+                _build_one(
+                    owner=owner, exp_key=exp_key, dataset=dataset, seed=seed,
+                    tag=tag, epochs=epochs, out_dir=out_root,
+                    private=args.private, bundle_b64=bundle_b64, bundle_sha=bundle_sha,
+                )
+            )
+        if args.push:
+            for kernel in kernels:
+                subprocess.run(["kaggle", "kernels", "push", "-p", str(kernel)], check=True)
+        print(f"\n{len(kernels)} kernel(s) built. Push with --push, or:")
+        for kernel in kernels:
+            print(f"  kaggle kernels push -p {kernel}")
+        return
+
     if args.exp:
-        if not args.owner:
-            raise SystemExit("--owner is required")
-        kernel = build_exp(args)
+        owner = detect_kaggle_username(args.owner)
+        args.owner = owner
+        bundle = _bundle_bytes()
+        kernel = build_exp(args, bundle)
         if args.push:
             subprocess.run(["kaggle", "kernels", "push", "-p", str(kernel)], check=True)
-            subprocess.run(["kaggle", "kernels", "status", f"{args.owner}/{kernel.name}"], check=True)
+            subprocess.run(["kaggle", "kernels", "status", f"{owner}/{kernel.name}"], check=True)
         else:
             print("\nDry build only. Push with:")
             print(f"  kaggle kernels push -p {kernel}")

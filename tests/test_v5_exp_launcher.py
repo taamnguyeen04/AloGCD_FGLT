@@ -95,3 +95,48 @@ def test_exp_cub_dataset():
     finally:
         if out.exists():
             shutil.rmtree(out)
+
+
+def test_docx_a_exp_exists():
+    """docx notebook A needs R2 (EMA teacher) + P0, which is not p0 or m1-p0."""
+    assert wave1._resolve_exp("r2-p0") == "r2-p0"
+    flags = wave1.EXP_SPECS["r2-p0"][0]
+    assert flags == ["--recipe", "r2", "--proto", "p0"]
+
+
+def test_owner_auto_detected_from_env(monkeypatch=None):
+    import os
+
+    old = os.environ.get("KAGGLE_USERNAME")
+    os.environ["KAGGLE_USERNAME"] = "autoacct"
+    try:
+        assert wave1.detect_kaggle_username() == "autoacct"
+        assert wave1.detect_kaggle_username("explicit") == "explicit"
+    finally:
+        if old is None:
+            os.environ.pop("KAGGLE_USERNAME", None)
+        else:
+            os.environ["KAGGLE_USERNAME"] = old
+
+
+def test_batches_reference_known_exps():
+    for name, batch in wave1.BATCHES.items():
+        for exp_key, dataset, seed, tag in batch["runs"]:
+            wave1._resolve_exp(exp_key)  # raises if unknown
+            assert dataset in ("in100", "cub"), (name, exp_key)
+            assert wave1._slug_ok(f"pt-{exp_key}-{dataset}-s{seed}-{tag}"), (name, exp_key, tag)
+
+
+def test_wave_plan_covers_both_documents():
+    runs_1 = {(e, d) for e, d, _s, _t in wave1.BATCHES["1-docx"]["runs"]}
+    # docx A-E: R2+P0, M1+P0, R1+P0+TA, R1+P0+TA+CA, M1 alone at 200 epochs
+    assert ("r2-p0", "in100") in runs_1
+    assert ("m1-p0", "in100") in runs_1
+    assert ("c", "in100") in runs_1
+    assert ("d", "in100") in runs_1
+    assert ("m1", "in100") in runs_1
+    assert wave1.BATCHES["1-docx"]["overrides"]["doce200"]["epochs"] == 200
+    # md wave-1: CUB ladder exists and is gated behind wave 2
+    cub = {e for e, d, _s, _t in wave1.BATCHES["3-cub"]["runs"] if d == "cub"}
+    assert {"r1", "r2", "hw", "m1", "m2", "p0"} <= cub
+
