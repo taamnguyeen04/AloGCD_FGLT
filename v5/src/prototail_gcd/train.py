@@ -584,6 +584,14 @@ def main(allowed_baseline: str | None = None) -> None:
     parser.add_argument("--num-workers", type=int, help="Override dataloader num_workers")
     parser.add_argument("--fp16", action=argparse.BooleanOptionalAction, default=True, help="Enable/disable FP16 AMP")
     parser.add_argument("--imb-ratio", "--imb_ratio", dest="imb_ratio", type=int, help="Override imbalance ratio")
+    parser.add_argument(
+        "--split-tag",
+        "--split_tag",
+        dest="split_tag",
+        type=str,
+        default=None,
+        help="Split protocol tag read from data.protocol.split_tag (e.g. 'ssb' for CUB-LT)",
+    )
     parser.add_argument("--save-freq", "--save_freq", dest="save_freq", type=int, default=5, help="Frequency (epochs) to save model_last.pt (default: 5)")
     parser.add_argument("--dataset-name", "--dataset_name", dest="dataset_name", choices=["cub", "cub200", "cars", "car", "scars", "aircraft", "air", "fgvc_aircraft", "herbarium", "herbarium19", "herb19", "inat", "inat2018", "inaturalist", "inaturalist2018", "cifar100", "cifar-100", "cifar_100", "imagenet100", "imagenet-100", "imagenet_100"], default=None, help="Dataset name: cub, cars, aircraft, herbarium19, inat2018, cifar100, imagenet100")
     parser.add_argument(
@@ -803,6 +811,8 @@ def main(allowed_baseline: str | None = None) -> None:
 
     if arguments.imb_ratio is not None and "protocol" in config.get("data", {}):
         config["data"]["protocol"]["imbalance_ratio"] = arguments.imb_ratio
+    if getattr(arguments, "split_tag", None):
+        config["data"].setdefault("protocol", {})["split_tag"] = str(arguments.split_tag)
 
     from prototail_gcd.v3_fixes import (
         ClusterPseudoStore,

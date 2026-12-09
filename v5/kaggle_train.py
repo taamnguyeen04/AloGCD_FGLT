@@ -93,6 +93,7 @@ def _prepare_gcd_dataset(
     repo_root: Path = Path("."),
     dataset_name: str = "cub",
     imb_ratio: int = 20,
+    split_tag: str | None = None,
 ) -> tuple[str, str]:
     """
     Locate or download dataset from https://www.kaggle.com/datasets/nguyntrnminhtm/gcd-data.
@@ -262,6 +263,10 @@ def _prepare_gcd_dataset(
         pattern = "imagenet100"
     else:
         pattern = f"*_imb{imb_ratio}"
+    # A tagged protocol (e.g. the SSB known-class split) lives in a different
+    # directory, so the pattern must include the tag or the split is invisible.
+    if split_tag:
+        pattern = pattern.replace("_k100_", f"_{split_tag}_k100_", 1)
 
     if norm in ("imagenet100", "imagenet-100", "imagenet"):
         if (repo_root / "splits/imagenet100").is_dir():
@@ -272,7 +277,13 @@ def _prepare_gcd_dataset(
             splits_root = str(repo_root / "data_uq_idxs")
     else:
         splits_root = str(repo_root / "data_uq_idxs")
-        if (repo_root / "data_uq_idxs" / pattern).is_dir():
+        if split_tag and (repo_root / "splits" / norm).is_dir():
+            splits_root = str(repo_root / "splits" / norm)
+        elif split_tag and (repo_root / "splits").is_dir():
+            splits_root = str(repo_root / "splits")
+        if (Path(splits_root) / pattern).is_dir():
+            pass
+        elif (repo_root / "data_uq_idxs" / pattern).is_dir():
             splits_root = str(repo_root / "data_uq_idxs")
         else:
             for sdir in search_dirs:
@@ -409,6 +420,14 @@ def main() -> None:
     )
     parser.add_argument("--dataset-name", "--dataset_name", dest="dataset_name", type=str, default="cub", help="Dataset name: cub, cars, aircraft")
     parser.add_argument("--imb-ratio", "--imb_ratio", dest="imb_ratio", type=int, default=10, help="Imbalance ratio: 10, 20, 50, 100")
+    parser.add_argument(
+        "--split-tag",
+        "--split_tag",
+        dest="split_tag",
+        type=str,
+        default=None,
+        help="Split protocol tag, e.g. 'ssb' -> cub200_ssb_k100_imb{IR} (default: legacy cub200_k100_imb{IR})",
+    )
     parser.add_argument(
         "--simgcd-eval-head",
         "--simgcd_eval_head",
@@ -557,6 +576,7 @@ def main() -> None:
         repo_root=repo_root,
         dataset_name=args.dataset_name,
         imb_ratio=args.imb_ratio,
+        split_tag=args.split_tag,
     )
     data_root = args.data_root or auto_data_root
     splits_root = args.splits_root or auto_splits_root
@@ -663,6 +683,8 @@ def main() -> None:
         cmd.append("--enable-prototail")
     if args.imb_ratio is not None:
         cmd.extend(["--imb-ratio", str(args.imb_ratio)])
+    if getattr(args, "split_tag", None):
+        cmd.extend(["--split-tag", str(args.split_tag)])
     if getattr(args, "simgcd_eval_head", None):
         cmd.extend(["--simgcd-eval-head", str(args.simgcd_eval_head)])
     if getattr(args, "use_parts", False):

@@ -382,11 +382,16 @@ def _build_one(
     private: bool,
     bundle_b64: str,
     bundle_sha: str,
+    split_tag: str | None = None,
 ) -> Path:
     key = _resolve_exp(exp_key)
     flags, desc = EXP_SPECS[key]
     common = IN100_COMMON if dataset == "in100" else CUB_COMMON
-    run_flags = list(common) + ["--seed", str(seed)] + list(flags)
+    run_flags = list(common)
+    if split_tag:
+        run_flags.extend(["--split-tag", split_tag])
+    run_flags.extend(["--seed", str(seed)])
+    run_flags.extend(flags)
     slug = f"pt-{key}-{dataset}-s{seed}-{tag}"
     if not _slug_ok(slug):
         raise SystemExit(
@@ -416,6 +421,7 @@ def build_exp(args, bundle: bytes) -> Path:
         private=args.private,
         bundle_b64=base64.b64encode(bundle).decode("ascii"),
         bundle_sha=hashlib.sha256(bundle).hexdigest(),
+        split_tag=getattr(args, "split_tag", None),
     )
 
 
@@ -453,6 +459,8 @@ def main() -> None:
     parser.add_argument("--seed", type=int, default=0)
     parser.add_argument("--tag", default=None, help="Slug suffix (default: UTC timestamp)")
     parser.add_argument("--dataset", choices=["in100", "cub"], default="in100")
+    parser.add_argument("--split-tag", default=None,
+                        help="Split protocol tag, e.g. ssb for the CUB-LT SSB split")
     parser.add_argument("--epochs", type=int, default=100)
     # --- waves ---
     parser.add_argument("--batch", choices=sorted(BATCHES), default=None,
@@ -493,6 +501,7 @@ def main() -> None:
                     owner=owner, exp_key=exp_key, dataset=dataset, seed=seed,
                     tag=tag, epochs=epochs, out_dir=out_root,
                     private=args.private, bundle_b64=bundle_b64, bundle_sha=bundle_sha,
+                    split_tag=getattr(args, "split_tag", None),
                 )
             )
         if args.push:

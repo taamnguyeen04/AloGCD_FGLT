@@ -72,6 +72,12 @@ def load_ssb_known_classes(path: Path, num_known: int) -> list[int]:
     if path.suffix in (".txt", ".csv"):
         values = [int(line.strip()) for line in path.read_text().splitlines() if line.strip()]
         return _validate(values, num_known, path)
+    if path.suffix == ".json":
+        payload = json.loads(path.read_text(encoding="utf-8"))
+        values = payload.get("known_classes") if isinstance(payload, dict) else None
+        if not isinstance(values, list):
+            raise SystemExit(f"{path} has no 'known_classes' list")
+        return _validate([int(v) for v in values], num_known, path)
     if path.suffix == ".npy":
         return _validate(_first_int_list(np.load(path)) or [], num_known, path)
 
