@@ -181,6 +181,7 @@ class SimGCDAdapter:
         return compute_simgcd_losses(
             projection=branch.projection,
             logits=branch.logits,
+            features=branch.global_features,
             batch=batch,
             context=context,
             config=config,
@@ -192,7 +193,14 @@ class SimGCDAdapter:
         config: Mapping[str, Any],
     ) -> Mapping[str, Sequence[Mapping[str, Any]]]:
         baseline_model = nn.Sequential(model.backbone, model.projector)
-        return {"main": parameter_groups(baseline_model)}
+        if not bool(config.get("v4_split_backbone_head", False)):
+            return {"main": parameter_groups(baseline_model)}
+        # Head warmup (HW) needs the backbone and the new heads in separate
+        # param groups so LPFTController can freeze/scale one without the other.
+        backbone_groups = [{**grp, "role": "backbone"} for grp in parameter_groups(model.backbone)]
+        head_model = model.projector
+        head_groups = [{**grp, "role": "head"} for grp in parameter_groups(head_model)]
+        return {"main": backbone_groups + head_groups}
 
     def before_epoch(
         self,
@@ -346,6 +354,7 @@ def compute_simgcd_losses(
     *,
     projection: torch.Tensor,
     logits: torch.Tensor,
+    features: torch.Tensor | None = None,
     batch: TrainingBatch,
     context: Mapping[str, Any],
     config: Mapping[str, Any],
@@ -421,6 +430,52 @@ def compute_simgcd_losses(
     total_loss = total_loss + supervised_weight * classification_loss
     total_loss = total_loss + (1.0 - supervised_weight) * contrastive_loss
     total_loss = total_loss + supervised_weight * supervised_contrastive_loss
+
+    # -------------------------------------------------------------------------
+    # V4 ep0 feature distillation (M2). SimGCD shares one backbone for the
+    # representation and the logits, so the gate is computed exactly as in
+    # BaCon: from labeled known centroids in the frozen ep0 space.
+    # -------------------------------------------------------------------------
+    extra_metrics: dict[str, torch.Tensor] = {}
+    v4_spec = context.get("v4_spec")
+    if (
+        v4_spec is not None
+        and v4_spec.ep0_distill_mode in ("full", "gated")
+        and context.get("ep0_features") is not None
+        and features is not None
+    ):
+        from prototail_gcd.v4_step1 import ep0_feature_distill_loss
+
+        epoch = int(context.get("epoch", 0))
+        head_warm = int(context.get("v4_head_warmup_epochs", v4_spec.head_warmup_epochs))
+        w = float(context.get("v4_ep0_distill_weight", v4_spec.ep0_distill_weight))
+        if epoch >= head_warm and w > 0.0:
+            ep0_feats = context["ep0_features"]
+            anchor = context.get("v4_ep0_anchor")
+            sample_weights = None
+            if v4_spec.ep0_distill_mode == "gated":
+                if anchor is None:
+                    raise RuntimeError("SimGCD m2_gated requires a calibrated ep0 anchor")
+                sharp = float(context.get("v4_gate_sharpness", v4_spec.gate_sharpness))
+                sample_weights = anchor.compute_gate(
+                    ep0_feats,
+                    labeled_mask,
+                    num_views,
+                    sharpness=sharp,
+                )
+            ep0_loss, cos0 = ep0_feature_distill_loss(
+                features,
+                ep0_feats,
+                sample_weights=sample_weights,
+                known_basis_q=(
+                    anchor.known_basis_q
+                    if (bool(context.get("v4_use_orth_proj", v4_spec.use_orth_proj)) and anchor is not None and anchor.calibrated)
+                    else None
+                ),
+            )
+            total_loss = total_loss + w * ep0_loss
+            extra_metrics["ep0_distill"] = ep0_loss
+            extra_metrics["ep0_cos"] = cos0
 
     # -------------------------------------------------------------------------
     # Pseudo-labeling (Semi-Supervised Consistency / Cross-Entropy on Unlabeled)
@@ -543,4 +598,5 @@ def compute_simgcd_losses(
         "pseudo": pseudo_loss,
         "n_pseudo_known": torch.tensor(n_pseudo_known, device=logits.device),
         "n_pseudo_novel": torch.tensor(n_pseudo_novel, device=logits.device),
+        **extra_metrics,
     }

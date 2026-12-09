@@ -1035,12 +1035,18 @@ def main(allowed_baseline: str | None = None) -> None:
         else (v4_spec is not None or v3_spec is not None)
     )
     v4_ep0_anchor = None
-    if baseline_name == "bacon" and (
-        rank_audit_enabled
+    needs_ep0_anchor = (
+        (baseline_name == "bacon" and rank_audit_enabled)
         or (v4_spec is not None and v4_spec.ep0_distill_mode in ("full", "gated"))
-    ):
+    )
+    if needs_ep0_anchor:
+        anchor_backbone = getattr(
+            model,
+            "classification_backbone",
+            getattr(model, "contrastive_backbone", getattr(model, "backbone", None)),
+        )
         v4_ep0_anchor = PretrainedBlock11Anchor(
-            model.contrastive_backbone,
+            anchor_backbone,
             finetune_from_block=int(model.finetune_from_block),
         ).to(device)
         if v4_spec is not None and (v4_spec.ep0_distill_mode == "gated" or v4_use_orth):

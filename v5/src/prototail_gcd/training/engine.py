@@ -160,10 +160,23 @@ class TrainingEngine:
                         images, forward_features=forward_features
                     )
 
-                if need_ep0_feats and shared_frozen_tokens is not None:
-                    step_context["ep0_features"] = v4_ep0_anchor.forward_from_tokens(
-                        shared_frozen_tokens
-                    )
+                if need_ep0_feats:
+                    if shared_frozen_tokens is not None:
+                        step_context["ep0_features"] = v4_ep0_anchor.forward_from_tokens(
+                            shared_frozen_tokens
+                        )
+                    else:
+                        # SimGCD: one shared backbone with no frozen-trunk split
+                        # helper, so run the expected frozen ep0 path directly.
+                        ep0_backbone = getattr(self.model, "backbone", None)
+                        if ep0_backbone is not None:
+                            from prototail_gcd.models.dino_backbone import forward_frozen_trunk
+                            ft = forward_frozen_trunk(
+                                ep0_backbone,
+                                images,
+                                finetune_from_block=v4_ep0_anchor.finetune_from_block,
+                            )
+                            step_context["ep0_features"] = v4_ep0_anchor.forward_from_tokens(ft)
 
         with autocast_cuda(enabled=self.use_fp16 and device.type == "cuda"):
             if shared_frozen_tokens is not None:
