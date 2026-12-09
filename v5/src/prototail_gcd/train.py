@@ -507,6 +507,62 @@ def _build_optimizers(
     return optimizers
 
 
+def apply_recipe(arguments: argparse.Namespace) -> dict[str, Any]:
+    """Expand a named recipe into the underlying flags, in place.
+
+    Returns a small dict describing what was applied, for the banner. Recipe
+    names follow the spec's notation:
+
+      r1 = BaCon, no momentum teacher
+      r2 = r1 + global EMA teacher
+      hw = r2 + head warmup with backbone LR scale 1.0
+      m1 = r2 + LP-FT (backbone LR scale 0.2)
+      m2 = m1 + gated ep0 distillation (the frozen cl005 config)
+      c  = r1 + P0 + Temporal Assignment
+      d  = c + Controlled Prototype Adaptation
+
+    Explicit flags always win over a recipe default.
+    """
+    recipe = str(getattr(arguments, "recipe", "auto") or "auto").lower()
+    if recipe == "auto":
+        return {}
+
+    def _set(name: str, value: Any) -> None:
+        if getattr(arguments, name, None) in (None, False):
+            setattr(arguments, name, value)
+
+    if recipe in ("r1", "r2", "hw", "m1", "m2"):
+        if recipe == "r1":
+            _set("use_momentum_teacher", False)
+        else:
+            _set("use_momentum_teacher", True)
+        if recipe == "hw":
+            _set("v4_mode", "m1_lpft")
+            _set("backbone_lr_scale", 1.0)
+        elif recipe == "m1":
+            _set("v4_mode", "m1_lpft")
+            _set("backbone_lr_scale", 0.2)
+        elif recipe == "m2":
+            _set("v4_mode", "m2_gated")
+            _set("backbone_lr_scale", 1.0)
+            _set("ep0_distill_weight", 1.5)
+            _set("ep0_distill_weight_cl", 0.05)
+        return {"recipe": recipe}
+
+    if recipe in ("c", "d"):
+        _set("use_momentum_teacher", False)
+        # `proto` and `recipe` both default to a non-None sentinel, so a recipe
+        # is allowed to move them off that default.
+        if str(getattr(arguments, "proto", "off") or "off").lower() == "off":
+            arguments.proto = "p0"
+        _set("proto_ta", True)
+        if recipe == "d":
+            _set("proto_ca", True)
+        return {"recipe": recipe}
+
+    raise ValueError(f"Unknown recipe {recipe!r}")
+
+
 def main(allowed_baseline: str | None = None) -> None:
     parser = argparse.ArgumentParser()
     parser.add_argument("--config", type=Path, required=True)
@@ -652,6 +708,15 @@ def main(allowed_baseline: str | None = None) -> None:
         help="Log real-time EffRank and E_in_KnSpan(Kn/Nov) at ep 1,2,5 and eval intervals (auto-ON in v4/v3 modes)",
     )
     parser.add_argument(
+        "--recipe",
+        choices=["auto", "r1", "r2", "hw", "m1", "m2", "c", "d"],
+        default="auto",
+        help=(
+            "Named recipe from the spec. r1=BaCon(no teacher), r2=+teacher, hw=r2+head warmup "
+            "bb_lr_scale=1.0, m1=r2+LP-FT(0.2), m2=M1+gated ep0 distill, c=r1+P0+TA, d=r1+P0+TA+CA"
+        ),
+    )
+    parser.add_argument(
         "--proto",
         choices=["off", "p0"],
         default="off",
@@ -709,6 +774,7 @@ def main(allowed_baseline: str | None = None) -> None:
         help="Build the model, skip training, evaluate once at epoch 0 (frozen backbone), write summary.json",
     )
     arguments, _ = parser.parse_known_args()
+    recipe_info = apply_recipe(arguments)
 
     config = load_experiment(arguments.config)
     if arguments.run_name:
@@ -761,23 +827,27 @@ def main(allowed_baseline: str | None = None) -> None:
     enable_novel = bool(arguments.enable_novel_pseudo)
     proto_mode = str(getattr(arguments, "proto", "off") or "off").lower()
     proto_tail = bool(getattr(arguments, "proto_tail", False))
-    if proto_mode == "p0":
-        # Original Prototype only. Tail-aware capacity, D1/D2 promotion and
-        # promoted-sample supervision stay off unless --proto-tail is passed.
-        if v4_spec is None and v3_spec is None and getattr(arguments, "schedule", None) is None:
-            use_parts = True
-            ablate_capacity = not proto_tail
-            enable_pseudo = False
-            enable_novel = False
-    elif proto_mode != "off":
+    if proto_mode not in ("off", "p0"):
         raise ValueError(f"Unsupported --proto {proto_mode!r}")
+    proto_on = proto_mode == "p0"
+    if proto_on:
+        # Prototype composes with every v4 recipe (off / m1_lpft / m2_gated /
+        # m2_full / b_bia). It never turns on D1/D2 or promoted-sample
+        # supervision; those stay off unless the run is a +Tail ablation.
+        use_parts = True
+        ablate_capacity = not proto_tail
+        enable_pseudo = False
+        enable_novel = False
 
     method_config = config.get("method", {})
     if not isinstance(method_config, dict):
         raise ValueError("method configuration must be a mapping")
     if v4_spec is not None:
-        use_parts = False
-        method_config["enabled"] = False
+        # --v4-mode only controls the BaCon recipe (LP-FT, ep0 distillation, BIA).
+        # The Prototype plugin is orthogonal and can be layered on top.
+        if not proto_on:
+            use_parts = False
+            method_config["enabled"] = False
         enable_pseudo = False
         enable_novel = False
     elif v3_spec is not None:
@@ -1135,6 +1205,16 @@ def main(allowed_baseline: str | None = None) -> None:
     print(f"Run Name:                 {config['experiment']['name']}")
     print(f"Ablation Setting:         {detected_config}")
     print(f"Baseline Architecture:    {baseline_name.upper()}")
+    if recipe_info.get("recipe"):
+        print(f"Recipe:                   {recipe_info['recipe']}")
+    print(
+        f"Composition:              "
+        f"v4_mode={v4_spec.name if v4_spec is not None else 'off'} | "
+        f"proto={proto_mode} | proto_tail={'on' if proto_tail else 'off'} | "
+        f"TA={'on' if method_settings.get('proto_ta') else 'off'} | "
+        f"CA={'on' if method_settings.get('proto_ca') else 'off'} | "
+        f"teacher={'on' if use_teacher else 'off'}"
+    )
     print(f"Dataset / Split:          {dataset_name} (imb_ratio={config['data']['protocol'].get('imbalance_ratio', 'N/A')}, known={len(dataset.known_class_ids)}, total={dataset.num_classes})")
     print(f"Total Epochs / Workers:   {epoch_count} epochs / {optimization.get('num_workers', 2)} workers")
     print(f"Ablation Component Verification:")

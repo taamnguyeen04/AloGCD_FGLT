@@ -502,6 +502,7 @@ def main() -> None:
     parser.add_argument("--dump-features", choices=["off", "final"], default=None, help="Dump L2-normalized cl/ce features at the final epoch")
     parser.add_argument("--eval-only-ep0", action="store_true", default=False, help="Build the model, skip training, evaluate once at epoch 0")
     parser.add_argument("--proto", choices=["off", "p0"], default="off", help="Prototype plugin: p0 = original Prototype only")
+    parser.add_argument("--recipe", choices=["auto", "r1", "r2", "hw", "m1", "m2", "c", "d"], default="auto", help="Named recipe from the spec")
     parser.add_argument("--proto-tail", action="store_true", default=False, help="Add tail-aware capacity regularization (L_cap) to --proto p0")
     parser.add_argument("--proto-ta", action="store_true", default=False, help="Enable Temporal Assignment Memory for the Prototype bank")
     parser.add_argument("--proto-ta-rho", type=float, default=None, help="Temporal Assignment Memory momentum (default: 0.8)")
@@ -729,6 +730,8 @@ def main() -> None:
         cmd.append("--eval-only-ep0")
     if getattr(args, "proto", "off") and args.proto != "off":
         cmd.extend(["--proto", str(args.proto)])
+    if getattr(args, "recipe", "auto") and args.recipe != "auto":
+        cmd.extend(["--recipe", str(args.recipe)])
     if getattr(args, "proto_tail", False):
         cmd.append("--proto-tail")
     if getattr(args, "proto_ta", False):
