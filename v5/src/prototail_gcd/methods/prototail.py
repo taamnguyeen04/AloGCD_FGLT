@@ -17,6 +17,33 @@ from prototail_gcd.contracts import (
 from prototail_gcd.models.dino_backbone import parse_block_index
 
 
+def scale_grad(x: torch.Tensor, s: float) -> torch.Tensor:
+    """Scale the gradient flowing through x by s, leaving the value untouched.
+
+    Used by Controlled Prototype Adaptation (--proto-ca) so Prototype losses
+    can only send s * dL/dtheta into shared backbones.
+    """
+    return x.detach() + float(s) * (x - x.detach())
+
+
+def proto_backbone_scale(
+    epoch: int,
+    *,
+    warmup: int,
+    ramp: int,
+    scale: float,
+) -> float:
+    """s(t): 0 during the first `warmup` epochs, linear ramp, then `scale`.
+
+    `epoch` is 1-based to match the spec's "epochs 1-5" wording.
+    """
+    if epoch <= warmup:
+        return 0.0
+    if epoch <= warmup + ramp:
+        return float(scale) * float(epoch - warmup) / float(max(ramp, 1))
+    return float(scale)
+
+
 class LatentPartModule(nn.Module):
     def __init__(
         self,
@@ -265,6 +292,10 @@ class ProtoTailPlugin:
         self.assignment_memory: torch.Tensor | None = None
         self.memory_initialized: torch.Tensor | None = None
         self._ta_diag: dict[str, float] = {}
+        # Controlled Prototype Adaptation (--proto-ca) handles.
+        self._model: Any = None
+        self._classification_head: Any = None
+        self._last_proto_scale: float = 1.0
 
     def attach(
         self,
@@ -284,6 +315,11 @@ class ProtoTailPlugin:
             config,
         )
         model.add_module("prototail", self.components)
+        # CA needs the classification head to rebuild the fused-CE path with a
+        # scaled feature gradient, so it can keep the head's own gradient
+        # unscaled.
+        self._model = model
+        self._classification_head = getattr(model, "classification_head", None)
 
     def _components(self) -> ProtoTailComponents:
         if self.components is None:
@@ -307,13 +343,36 @@ class ProtoTailPlugin:
             raise ValueError("ProtoTail requires exposed patch tokens")
         return classifier, patch_branch
 
-    def augment_output(self, output: ModelOutput) -> ModelOutput:
+    def _proto_scale(self, context: Mapping[str, Any] | None) -> float:
+        """Current CA scale s(t). 1.0 when CA is off."""
+        if not bool(self.config.get("proto_ca", False)):
+            return 1.0
+        epoch = int((context or {}).get("epoch", 0)) + 1  # spec is 1-based
+        return proto_backbone_scale(
+            epoch,
+            warmup=int(self.config.get("proto_ca_warmup", 5)),
+            ramp=int(self.config.get("proto_ca_ramp", 3)),
+            scale=float(self.config.get("proto_ca_scale", 0.2)),
+        )
+
+    def augment_output(
+        self,
+        output: ModelOutput,
+        context: Mapping[str, Any] | None = None,
+    ) -> ModelOutput:
         classifier, patch_branch = self._branches(output)
         if classifier.logits is None or patch_branch.patch_tokens is None:
             raise ValueError("ProtoTail received incomplete baseline outputs")
         patch_tokens = patch_branch.patch_tokens
         if bool(self.config.get("detach_part_backbone", False)):
             patch_tokens = patch_tokens.detach()
+        # CA path 1: patch-token path into the contrastive backbone. The native
+        # contrastive losses keep using the unscaled tokens; only the Prototype
+        # branch sees the scaled gradient.
+        if bool(self.config.get("proto_ca", False)):
+            s = self._proto_scale(context)
+            self._last_proto_scale = s
+            patch_tokens = scale_grad(patch_tokens, s)
         parts, attention = self._components().parts(patch_tokens)
         part_scores, _similarities, gates = self._components().prototypes(parts)
         auxiliary = dict(output.auxiliary)
@@ -324,6 +383,8 @@ class ProtoTailPlugin:
             "gates": gates,
             "global_logits": classifier.logits,
             "global_features": patch_branch.global_features,
+            "classification_features": classifier.global_features,
+            "proto_scale": self._last_proto_scale,
         }
         return ModelOutput(branches=output.branches, auxiliary=auxiliary)
 
@@ -451,10 +512,20 @@ class ProtoTailPlugin:
                 + sup_weight * part_sup_ce
             )
         else:
+            # CA path 2: the fused CE reaches the classification backbone
+            # through global_logits. Rebuild those logits from a scaled copy of
+            # the classification features so the backbone gradient is scaled
+            # while the classification head's own gradient stays unscaled.
+            ca_logits = logits
+            if bool(self.config.get("proto_ca", False)) and self._classification_head is not None:
+                ce_features = values.get("classification_features")
+                if torch.is_tensor(ce_features) and ce_features.shape[0] == logits.shape[0]:
+                    s = float(values.get("proto_scale", self._last_proto_scale))
+                    ca_logits = self._classification_head(scale_grad(ce_features, s))
             if is_simgcd:
                 view_count = logits.shape[0] // batch_size
                 fused_logits = (
-                    logits
+                    ca_logits
                     + float(self.config.get("part_weight", 0.5)) * part_scores
                 )
                 repeated_mask = labeled.repeat(view_count)
@@ -462,7 +533,7 @@ class ProtoTailPlugin:
                 supervised_labels = labels.repeat(view_count)[repeated_mask]
             else:
                 fused_logits = (
-                    logits[:batch_size]
+                    ca_logits[:batch_size]
                     + float(self.config.get("part_weight", 0.5))
                     * part_scores[:batch_size]
                 )

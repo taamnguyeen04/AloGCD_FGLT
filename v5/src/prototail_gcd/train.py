@@ -676,6 +676,15 @@ def main(allowed_baseline: str | None = None) -> None:
         help="Momentum of the Temporal Assignment Memory (default: 0.8)",
     )
     parser.add_argument(
+        "--proto-ca",
+        action="store_true",
+        default=False,
+        help="Enable Controlled Prototype Adaptation (scale only the Prototype-induced backbone gradient)",
+    )
+    parser.add_argument("--proto-ca-warmup", type=int, default=5, help="CA: epochs with s(t)=0 (default: 5)")
+    parser.add_argument("--proto-ca-ramp", type=int, default=3, help="CA: linear ramp epochs (default: 3)")
+    parser.add_argument("--proto-ca-scale", type=float, default=0.2, help="CA: steady-state gradient scale (default: 0.2)")
+    parser.add_argument(
         "--eval-du-km5-from",
         type=int,
         default=None,
@@ -810,6 +819,13 @@ def main(allowed_baseline: str | None = None) -> None:
             raise ValueError("--proto-ta requires --proto p0")
         method_settings["proto_ta"] = True
         method_settings["proto_ta_rho"] = float(arguments.proto_ta_rho)
+    if bool(getattr(arguments, "proto_ca", False)):
+        if str(getattr(arguments, "proto", "off")) != "p0":
+            raise ValueError("--proto-ca requires --proto p0")
+        method_settings["proto_ca"] = True
+        method_settings["proto_ca_warmup"] = int(arguments.proto_ca_warmup)
+        method_settings["proto_ca_ramp"] = int(arguments.proto_ca_ramp)
+        method_settings["proto_ca_scale"] = float(arguments.proto_ca_scale)
     if v3_spec is not None:
         method_settings["fixed_capacity_gates"] = bool(v3_spec.fixed_capacity_gates)
         method_settings["detach_part_backbone"] = bool(getattr(arguments, "detach_part_backbone", False))
@@ -1144,7 +1160,8 @@ def main(allowed_baseline: str | None = None) -> None:
             f"gate_lr={method_settings['gate_learning_rate']} fused_w={method_settings['part_loss_weight']} "
             f"part_w={method_settings['part_weight']} temp={method_settings['temperature']} "
             f"gate_reg={method_settings['gate_bound_weight']} "
-            f"TA={'ON rho=%s' % method_settings.get('proto_ta_rho') if method_settings.get('proto_ta') else 'OFF'}"
+            f"TA={'ON rho=%s' % method_settings.get('proto_ta_rho') if method_settings.get('proto_ta') else 'OFF'} "
+            f"CA={'ON s=%s warmup=%s ramp=%s' % (method_settings.get('proto_ca_scale'), method_settings.get('proto_ca_warmup'), method_settings.get('proto_ca_ramp')) if method_settings.get('proto_ca') else 'OFF'}"
         )
     print("=" * 68 + "\n")
 

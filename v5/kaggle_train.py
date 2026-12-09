@@ -505,6 +505,10 @@ def main() -> None:
     parser.add_argument("--proto-tail", action="store_true", default=False, help="Add tail-aware capacity regularization (L_cap) to --proto p0")
     parser.add_argument("--proto-ta", action="store_true", default=False, help="Enable Temporal Assignment Memory for the Prototype bank")
     parser.add_argument("--proto-ta-rho", type=float, default=None, help="Temporal Assignment Memory momentum (default: 0.8)")
+    parser.add_argument("--proto-ca", action="store_true", default=False, help="Enable Controlled Prototype Adaptation")
+    parser.add_argument("--proto-ca-warmup", type=int, default=None, help="CA: epochs with s(t)=0 (default: 5)")
+    parser.add_argument("--proto-ca-ramp", type=int, default=None, help="CA: ramp epochs (default: 3)")
+    parser.add_argument("--proto-ca-scale", type=float, default=None, help="CA: steady-state gradient scale (default: 0.2)")
     parser.add_argument(
         "--use-momentum-teacher",
         "--use_momentum_teacher",
@@ -731,6 +735,14 @@ def main() -> None:
         cmd.append("--proto-ta")
     if getattr(args, "proto_ta_rho", None) is not None:
         cmd.extend(["--proto-ta-rho", str(args.proto_ta_rho)])
+    if getattr(args, "proto_ca", False):
+        cmd.append("--proto-ca")
+    if getattr(args, "proto_ca_warmup", None) is not None:
+        cmd.extend(["--proto-ca-warmup", str(args.proto_ca_warmup)])
+    if getattr(args, "proto_ca_ramp", None) is not None:
+        cmd.extend(["--proto-ca-ramp", str(args.proto_ca_ramp)])
+    if getattr(args, "proto_ca_scale", None) is not None:
+        cmd.extend(["--proto-ca-scale", str(args.proto_ca_scale)])
     if getattr(args, "use_momentum_teacher", None) is True:
         cmd.append("--use-momentum-teacher")
     elif getattr(args, "use_momentum_teacher", None) is False:

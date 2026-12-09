@@ -175,7 +175,7 @@ class TrainingEngine:
             else:
                 output = self.baseline.forward(self.model, batch)
             if self.method is not None:
-                output = self.method.augment_output(output)
+                output = self.method.augment_output(output, step_context)
                 audit("visit", batch, output, step_context)
             losses = self.baseline.compute_losses(
                 output,
