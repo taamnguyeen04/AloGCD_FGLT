@@ -664,6 +664,18 @@ def main(allowed_baseline: str | None = None) -> None:
         help="Add tail-aware capacity regularization (L_cap) on top of --proto p0",
     )
     parser.add_argument(
+        "--proto-ta",
+        action="store_true",
+        default=False,
+        help="Enable Temporal Assignment Memory for the Prototype bank update",
+    )
+    parser.add_argument(
+        "--proto-ta-rho",
+        type=float,
+        default=0.8,
+        help="Momentum of the Temporal Assignment Memory (default: 0.8)",
+    )
+    parser.add_argument(
         "--eval-du-km5-from",
         type=int,
         default=None,
@@ -792,6 +804,12 @@ def main(allowed_baseline: str | None = None) -> None:
                 "capacity_regularization_weight": 0.05 if proto_tail else 0.0,
             }
         )
+    if bool(getattr(arguments, "proto_ta", False)):
+        # --proto-ta is meaningless without a prototype bank to stabilize.
+        if str(getattr(arguments, "proto", "off")) != "p0":
+            raise ValueError("--proto-ta requires --proto p0")
+        method_settings["proto_ta"] = True
+        method_settings["proto_ta_rho"] = float(arguments.proto_ta_rho)
     if v3_spec is not None:
         method_settings["fixed_capacity_gates"] = bool(v3_spec.fixed_capacity_gates)
         method_settings["detach_part_backbone"] = bool(getattr(arguments, "detach_part_backbone", False))
@@ -1125,7 +1143,8 @@ def main(allowed_baseline: str | None = None) -> None:
             f"conf={method_settings['pseudo_confidence']} slot_lr={method_settings['learning_rate']} "
             f"gate_lr={method_settings['gate_learning_rate']} fused_w={method_settings['part_loss_weight']} "
             f"part_w={method_settings['part_weight']} temp={method_settings['temperature']} "
-            f"gate_reg={method_settings['gate_bound_weight']}"
+            f"gate_reg={method_settings['gate_bound_weight']} "
+            f"TA={'ON rho=%s' % method_settings.get('proto_ta_rho') if method_settings.get('proto_ta') else 'OFF'}"
         )
     print("=" * 68 + "\n")
 

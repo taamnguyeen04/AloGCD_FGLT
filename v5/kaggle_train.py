@@ -503,6 +503,8 @@ def main() -> None:
     parser.add_argument("--eval-only-ep0", action="store_true", default=False, help="Build the model, skip training, evaluate once at epoch 0")
     parser.add_argument("--proto", choices=["off", "p0"], default="off", help="Prototype plugin: p0 = original Prototype only")
     parser.add_argument("--proto-tail", action="store_true", default=False, help="Add tail-aware capacity regularization (L_cap) to --proto p0")
+    parser.add_argument("--proto-ta", action="store_true", default=False, help="Enable Temporal Assignment Memory for the Prototype bank")
+    parser.add_argument("--proto-ta-rho", type=float, default=None, help="Temporal Assignment Memory momentum (default: 0.8)")
     parser.add_argument(
         "--use-momentum-teacher",
         "--use_momentum_teacher",
@@ -725,6 +727,10 @@ def main() -> None:
         cmd.extend(["--proto", str(args.proto)])
     if getattr(args, "proto_tail", False):
         cmd.append("--proto-tail")
+    if getattr(args, "proto_ta", False):
+        cmd.append("--proto-ta")
+    if getattr(args, "proto_ta_rho", None) is not None:
+        cmd.extend(["--proto-ta-rho", str(args.proto_ta_rho)])
     if getattr(args, "use_momentum_teacher", None) is True:
         cmd.append("--use-momentum-teacher")
     elif getattr(args, "use_momentum_teacher", None) is False:

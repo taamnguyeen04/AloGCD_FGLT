@@ -260,6 +260,11 @@ class ProtoTailPlugin:
         self.config: Mapping[str, Any] = {}
         self.components: ProtoTailComponents | None = None
         self._shared_parameters: tuple[nn.Parameter, ...] = ()
+        # Temporal Assignment Memory (--proto-ta): detached soft assignments
+        # indexed by stable dataset sample id, uq index space.
+        self.assignment_memory: torch.Tensor | None = None
+        self.memory_initialized: torch.Tensor | None = None
+        self._ta_diag: dict[str, float] = {}
 
     def attach(
         self,
@@ -796,17 +801,40 @@ class ProtoTailPlugin:
             raise ValueError("Invalid known class count for ProtoTail")
         if epoch > int(self.config.get("novel_prototype_end_epoch", 60)):
             return
-        pseudo_label_logits = logits
-        if not is_simgcd:
-            pseudo_label_logits = (
-                logits
-                + float(self.config.get("part_weight", 0.5))
-                * bank(parts)[0]
+        # Full-view logits/parts: values hold every augmented view stacked, and
+        # Temporal Assignment has to average over views before it updates the
+        # per-image memory. Without --proto-ta only the first view is used,
+        # exactly as before.
+        full_logits = values["global_logits"]
+        full_parts = values["parts"]
+        if torch.is_tensor(full_logits) and full_logits.shape[0] % batch_size == 0:
+            num_views = full_logits.shape[0] // batch_size
+        else:
+            num_views = 1
+        if is_simgcd:
+            full_prob_logits = full_logits
+        else:
+            bank_scores_full = bank(full_parts.detach())[0] if torch.is_tensor(full_parts) else bank(parts)[0]
+            full_prob_logits = (
+                full_logits
+                + float(self.config.get("part_weight", 0.5)) * bank_scores_full
             )
-        probabilities = (
-            pseudo_label_logits / float(self.config.get("temperature", 0.1))
+        probabilities_full = (
+            full_prob_logits / float(self.config.get("temperature", 0.1))
         ).softmax(dim=-1)
-        confidence, pseudo_labels = probabilities.max(dim=-1)
+        if self._ta_enabled():
+            # Temporal Assignment Memory: only the update_novel call reads the
+            # stabilized assignment. BaCon losses and the native training
+            # targets never see it.
+            stable = self._update_assignment_memory(
+                batch,
+                probabilities_full,
+                num_views=num_views,
+                num_classes=class_count,
+            )
+            confidence, pseudo_labels = stable.max(dim=-1)
+        else:
+            confidence, pseudo_labels = probabilities_full[:batch_size].max(dim=-1)
         if torch.any(unlabeled):
             audit("bank_route", batch, unlabeled, logits, confidence, pseudo_labels, float(self.config.get("pseudo_confidence", 0.7)))
             bank.update_novel(
@@ -816,6 +844,88 @@ class ProtoTailPlugin:
                 threshold=float(self.config.get("pseudo_confidence", 0.7)),
                 momentum=momentum,
             )
+
+    def _ta_enabled(self) -> bool:
+        return bool(self.config.get("proto_ta", False))
+
+    def _assignment_memory_init(
+        self,
+        num_samples: int,
+        num_classes: int,
+        device: torch.device,
+    ) -> None:
+        if self.assignment_memory is None or self.assignment_memory.shape[0] < num_samples:
+            self.assignment_memory = torch.zeros(
+                (num_samples, num_classes), dtype=torch.float32, device=device
+            )
+            self.memory_initialized = torch.zeros(
+                num_samples, dtype=torch.bool, device=device
+            )
+
+    @torch.no_grad()
+    def _update_assignment_memory(
+        self,
+        batch: TrainingBatch,
+        probabilities_full: torch.Tensor,
+        *,
+        num_views: int,
+        num_classes: int,
+    ) -> torch.Tensor:
+        """Update the detached assignment memory and return the stabilized rows.
+
+        - All views of a sample are averaged before the update; the historical
+          v4 code only used the first view.
+        - Duplicate sample ids inside a batch are scatter-averaged so each
+          unique id is updated once per step.
+        - q̄ <- rho*q̄ + (1-rho)*q for initialized ids, q̄ <- q otherwise.
+        Returns a [batch_size, C] tensor of stabilized probabilities aligned to
+        the first-view rows, so callers can `max(-1)` as before.
+        """
+        device = probabilities_full.device
+        batch_size = int(batch.sample_ids.numel())
+        sample_ids = batch.sample_ids.to(device).long().reshape(-1)
+        rho = float(self.config.get("proto_ta_rho", 0.8))
+        max_id = int(sample_ids.max().item()) + 1 if sample_ids.numel() else 1
+        self._assignment_memory_init(max_id, num_classes, device)
+        memory = self.assignment_memory
+        initialized = self.memory_initialized
+
+        # Average over views: probabilities_full is [num_views * B, C].
+        view_probs = probabilities_full.reshape(num_views, batch_size, num_classes)
+        per_image = view_probs.mean(dim=0)  # [B, C]
+
+        uniq, inverse = torch.unique(sample_ids, return_inverse=True)
+        summed = torch.zeros((uniq.numel(), num_classes), dtype=torch.float32, device=device)
+        summed.index_add_(0, inverse, per_image.float())
+        counts = torch.zeros(uniq.numel(), dtype=torch.float32, device=device)
+        counts.index_add_(0, inverse, torch.ones_like(inverse, dtype=torch.float32))
+        averaged = summed / counts.clamp_min(1.0).unsqueeze(-1)
+
+        was_initialized = initialized[uniq].clone()
+        blended = torch.where(
+            was_initialized.unsqueeze(-1),
+            rho * memory[uniq] + (1.0 - rho) * averaged,
+            averaged,
+        )
+        memory[uniq] = blended
+        initialized[uniq] = True
+
+        # Diagnostics (logging only; no decision reads these).
+        if int(uniq.numel()) > 0:
+            self._ta_diag = {
+                "ta_unique_ids": float(uniq.numel()),
+                "ta_repeated_ids": float(batch_size - uniq.numel()),
+                "ta_newly_initialized": float((~was_initialized).sum().item()),
+                "ta_mean_entropy": float(
+                    (
+                        -(blended.clamp_min(1e-8).log() * blended).sum(dim=-1).mean()
+                    ).item()
+                ),
+            }
+        return memory[sample_ids].reshape(batch_size, num_classes)
+
+    def ta_diagnostics(self) -> dict[str, float]:
+        return dict(self._ta_diag)
 
     def predict(self, output: ModelOutput) -> PredictionOutput:
         values = output.auxiliary.get("prototail")
