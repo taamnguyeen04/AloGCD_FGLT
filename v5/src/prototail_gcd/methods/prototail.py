@@ -745,6 +745,34 @@ class ProtoTailPlugin:
             else batch.labeled_mask,
             device=parts.device,
         ).bool()
+        # Temporal Assignment Memory updates from epoch 1, BEFORE any bank
+        # window opens, so assignments are already stable when the first
+        # update_novel runs at epoch 30. Nothing below this line in the plain
+        # (non-schedule, non-v3) path may return before the memory is updated.
+        ta_stable: torch.Tensor | None = None
+        if self._ta_enabled():
+            full_logits_ta = values["global_logits"]
+            if torch.is_tensor(full_logits_ta) and full_logits_ta.shape[0] % batch_size == 0:
+                num_views_ta = full_logits_ta.shape[0] // batch_size
+            else:
+                num_views_ta = 1
+            is_simgcd_ta = "student" in output.branches
+            prob_logits = full_logits_ta
+            if not is_simgcd_ta:
+                full_parts_ta = values["parts"]
+                if torch.is_tensor(full_parts_ta):
+                    prob_logits = full_logits_ta + float(
+                        self.config.get("part_weight", 0.5)
+                    ) * self._components().prototypes(full_parts_ta)[0]
+            probabilities_full = (
+                prob_logits / float(self.config.get("temperature", 0.1))
+            ).softmax(dim=-1)
+            ta_stable = self._update_assignment_memory(
+                batch,
+                probabilities_full,
+                num_views=num_views_ta,
+                num_classes=full_logits_ta.shape[-1],
+            )
         bank = self._components().prototypes
         known_class_count = int(context["num_known_classes"])
         v3_spec = context.get("v3_spec")
@@ -893,17 +921,11 @@ class ProtoTailPlugin:
         probabilities_full = (
             full_prob_logits / float(self.config.get("temperature", 0.1))
         ).softmax(dim=-1)
-        if self._ta_enabled():
+        if ta_stable is not None:
             # Temporal Assignment Memory: only the update_novel call reads the
             # stabilized assignment. BaCon losses and the native training
             # targets never see it.
-            stable = self._update_assignment_memory(
-                batch,
-                probabilities_full,
-                num_views=num_views,
-                num_classes=class_count,
-            )
-            confidence, pseudo_labels = stable.max(dim=-1)
+            confidence, pseudo_labels = ta_stable.max(dim=-1)
         else:
             confidence, pseudo_labels = probabilities_full[:batch_size].max(dim=-1)
         if torch.any(unlabeled):
