@@ -652,6 +652,18 @@ def main(allowed_baseline: str | None = None) -> None:
         help="Log real-time EffRank and E_in_KnSpan(Kn/Nov) at ep 1,2,5 and eval intervals (auto-ON in v4/v3 modes)",
     )
     parser.add_argument(
+        "--proto",
+        choices=["off", "p0"],
+        default="off",
+        help="Prototype plugin: 'p0' ports the original Prototype only (no L_cap, no D1/D2, no PromotionStore)",
+    )
+    parser.add_argument(
+        "--proto-tail",
+        action="store_true",
+        default=False,
+        help="Add tail-aware capacity regularization (L_cap) on top of --proto p0",
+    )
+    parser.add_argument(
         "--eval-du-km5-from",
         type=int,
         default=None,
@@ -726,6 +738,18 @@ def main(allowed_baseline: str | None = None) -> None:
     ablate_capacity = bool(arguments.ablate_adaptive_capacity)
     enable_pseudo = bool(arguments.enable_pseudo_labeling)
     enable_novel = bool(arguments.enable_novel_pseudo)
+    proto_mode = str(getattr(arguments, "proto", "off") or "off").lower()
+    proto_tail = bool(getattr(arguments, "proto_tail", False))
+    if proto_mode == "p0":
+        # Original Prototype only. Tail-aware capacity, D1/D2 promotion and
+        # promoted-sample supervision stay off unless --proto-tail is passed.
+        if v4_spec is None and v3_spec is None and getattr(arguments, "schedule", None) is None:
+            use_parts = True
+            ablate_capacity = not proto_tail
+            enable_pseudo = False
+            enable_novel = False
+    elif proto_mode != "off":
+        raise ValueError(f"Unsupported --proto {proto_mode!r}")
 
     method_config = config.get("method", {})
     if not isinstance(method_config, dict):
@@ -748,6 +772,26 @@ def main(allowed_baseline: str | None = None) -> None:
     method_settings = method_config.get("config", {})
     if not isinstance(method_settings, dict):
         raise ValueError("method.config must be a mapping")
+    if proto_mode == "p0":
+        # Paper Section 3.3/3.5 + Appendix B values. Recorded explicitly so a
+        # P0 run cannot silently inherit a different YAML value.
+        method_settings.update(
+            {
+                "num_slots": 3,
+                "attention_temperature": 0.07,
+                "prototype_momentum": 0.99,
+                "prototype_warmup_epochs": 30,
+                "novel_prototype_end_epoch": 60,
+                "pseudo_confidence": 0.7,
+                "learning_rate": 0.05,
+                "gate_learning_rate": 0.01,
+                "part_loss_weight": 1.0,
+                "part_weight": 0.5,
+                "temperature": 0.1,
+                "gate_bound_weight": 0.05,
+                "capacity_regularization_weight": 0.05 if proto_tail else 0.0,
+            }
+        )
     if v3_spec is not None:
         method_settings["fixed_capacity_gates"] = bool(v3_spec.fixed_capacity_gates)
         method_settings["detach_part_backbone"] = bool(getattr(arguments, "detach_part_backbone", False))
@@ -1068,6 +1112,21 @@ def main(allowed_baseline: str | None = None) -> None:
     print(f"  [5] Pseudo-Labeling (D1): {'ACTIVE (known classes)' if enable_pseudo else 'DISABLED'}")
     print(f"  [6] Pseudo-Labeling (D2): {'ACTIVE (novel classes)' if (enable_pseudo and enable_novel) else 'DISABLED'}")
     print(f"  [7] Momentum Teacher:     {'ACTIVE (m0=0.996)' if teacher is not None else 'DISABLED'}")
+    if proto_mode == "p0":
+        print("=" * 68)
+        print(
+            f"[PROTO MODE] p0: original Prototype only | L_cap={'ON' if proto_tail else 'OFF'} | "
+            f"D1/D2=OFF | PromotionStore=OFF | promoted-sample supervision=OFF"
+        )
+        print(
+            f"  slots={method_settings['num_slots']} tau_attn={method_settings['attention_temperature']} "
+            f"proto_m0={method_settings['prototype_momentum']} proto_start=ep{method_settings['prototype_warmup_epochs']} "
+            f"novel_window=ep{method_settings['prototype_warmup_epochs']}-{method_settings['novel_prototype_end_epoch']} "
+            f"conf={method_settings['pseudo_confidence']} slot_lr={method_settings['learning_rate']} "
+            f"gate_lr={method_settings['gate_learning_rate']} fused_w={method_settings['part_loss_weight']} "
+            f"part_w={method_settings['part_weight']} temp={method_settings['temperature']} "
+            f"gate_reg={method_settings['gate_bound_weight']}"
+        )
     print("=" * 68 + "\n")
 
     from prototail_gcd.pseudo import PromotionStore, PaperDualSelector
@@ -1171,7 +1230,9 @@ def main(allowed_baseline: str | None = None) -> None:
             seed=seed,
             known_epochs=tuple(e for e in range(30, 200, 10) if e <= selector_end_epoch),
         )
-        if not method_enabled:
+        if not method_enabled or proto_mode == "p0":
+            # --proto p0 is a self-contained plugin: no D1/D2 promotion and no
+            # PromotionStore, so nothing writes pseudo-labels into the batch.
             selector = None
         else:
             context["promotion_store"] = promotion_store
