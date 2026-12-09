@@ -75,6 +75,86 @@ def _as_numpy(value: Any) -> np.ndarray:
     return np.asarray(value)
 
 
+_WINDOW_METRICS = (
+    "km_multi_all_mean",
+    "km_multi_old_mean",
+    "km_multi_new_mean",
+    "km_multi_k_many_mean",
+    "km_multi_k_med_mean",
+    "km_multi_k_few_mean",
+    "km_multi_u_many_mean",
+    "km_multi_u_med_mean",
+    "km_multi_u_few_mean",
+    "global_kmeans_km_multi_all_mean",
+    "global_kmeans_km_multi_old_mean",
+    "global_kmeans_km_multi_new_mean",
+)
+
+
+def _window_means(
+    records: list[dict[str, Any]],
+    window_from: int,
+) -> tuple[dict[str, dict[str, float]], list[int]]:
+    """Mean of each KM-5 metric over evaluation epochs >= window_from.
+
+    Records below the window are dropped so the mean never mixes a full KM-5
+    epoch with a single-restart one. Metrics absent at every epoch in the
+    window are omitted rather than reported as 0.
+    """
+    kept = [r for r in records if int(r["epoch"]) >= int(window_from)]
+    epochs = sorted(int(r["epoch"]) for r in kept)
+    out: dict[str, dict[str, float]] = {"test": {}, "du": {}}
+    for split_key, record_key in (("test", "test"), ("du", "unlabeled_train")):
+        for metric in _WINDOW_METRICS:
+            values = [
+                float(r[record_key][metric])
+                for r in kept
+                if record_key in r
+                and r[record_key].get(metric) is not None
+                and float(r[record_key][metric]) >= 0
+            ]
+            if values:
+                out[split_key][metric] = round(float(np.mean(values)), 2)
+                out[split_key][f"{metric}_n"] = len(values)
+    return out, epochs
+
+
+def _format_eval_line(label: str, m: dict[str, Any]) -> str:
+    if not m:
+        return f"  {label:<18} (No evaluation record)"
+    all_v = m.get("all_acc", 0.0)
+    k_v = m.get("known_acc", 0.0)
+    n_v = m.get("novel_acc", 0.0)
+    h_v = m.get("h_score", 0.0)
+    line = f"  {label:<18} All: {all_v:6.2f}% | Known: {k_v:6.2f}% | Novel: {n_v:6.2f}% | H-Score: {h_v:6.2f}%"
+    if "k_many" in m and m["k_many"] is not None and m["k_many"] >= 0:
+        line += (
+            f"\n    Shot Breakdown:   Known [Many: {m.get('k_many', 0.0):.2f}, Med: {m.get('k_med', 0.0):.2f}, Few: {m.get('k_few', 0.0):.2f}]"
+            f"\n                      Novel [Many: {m.get('u_many', 0.0):.2f}, Med: {m.get('u_med', 0.0):.2f}, Few: {m.get('u_few', 0.0):.2f}]"
+        )
+    return line
+
+
+def _dump_features(path: Path, extras: dict[str, Any]) -> bool:
+    """Write features_final.npz (cl/ce features, labels, sample ids).
+
+    Labels are included for offline analysis only. Nothing in training or in
+    any reported number reads them.
+    """
+    required = ("cl_features", "ce_features", "targets", "sample_ids")
+    if not all(key in extras for key in required):
+        return False
+    np.savez_compressed(
+        path,
+        test_cl=extras["cl_features"].astype(np.float32),
+        test_ce=extras["ce_features"].astype(np.float32),
+        test_y=extras["targets"].astype(np.int64),
+        test_sample_ids=extras["sample_ids"].astype(np.int64),
+        test_predicted_ids=extras["predicted_ids"].astype(np.int64),
+    )
+    return True
+
+
 def evaluate(
     model: Any,
     loader: Any,
@@ -96,6 +176,7 @@ def evaluate(
     return_extras: dict[str, Any] | None = None,
     eval_kmeans_restarts: int = 1,
     eval_restart_n_init: int | None = None,
+    collect_features: bool = False,
 ) -> dict[str, float | None]:
     if kmeans_backend == "faiss_gpu" and device.type == "cpu":
         kmeans_backend = "sklearn_cpu" 
@@ -104,6 +185,10 @@ def evaluate(
     target_batches: list[np.ndarray] = []
     class_id_batches: list[np.ndarray] = []
     feature_batches: list[np.ndarray] = []
+    cl_feature_batches: list[np.ndarray] = []
+    ce_feature_batches: list[np.ndarray] = []
+    sample_id_batches: list[np.ndarray] = []
+    is_known_batches: list[np.ndarray] = []
     diagnostic_batches: dict[str, list[np.ndarray]] = {}
     diagnostic_feature_batches: dict[str, list[np.ndarray]] = {}
     part_argmax_batches: list[np.ndarray] = []
@@ -134,6 +219,27 @@ def evaluate(
                 model,
                 images.to(device, non_blocking=True),
             )
+            if collect_features:
+                aux = output.auxiliary
+                if aux.get("dump_cl") is not None:
+                    cl_feature_batches.append(_as_numpy(aux["dump_cl"]))
+                    ce_feature_batches.append(_as_numpy(aux["dump_ce"]))
+                    sample_id_batches.append(_as_numpy(aux["dump_sample_ids"]))
+                else:
+                    cl_b = output.branches.get("contrastive") or output.branches.get("student")
+                    ce_b = output.branches.get("classification") or output.branches.get("student")
+                    if cl_b is not None and cl_b.global_features is not None:
+                        cl_feature_batches.append(
+                            _as_numpy(torch.nn.functional.normalize(cl_b.global_features.float(), dim=-1))
+                        )
+                    if ce_b is not None and ce_b.global_features is not None:
+                        ce_feature_batches.append(
+                            _as_numpy(torch.nn.functional.normalize(ce_b.global_features.float(), dim=-1))
+                        )
+                    ids = _sample_ids
+                    sample_id_batches.append(
+                        _as_numpy(ids) if ids is not None else np.arange(len(targets))
+                    )
             if method is not None:
                 output = method.augment_output(output)
                 predictions = method.predict(output)
@@ -246,8 +352,12 @@ def evaluate(
             ("all_acc", "all"),
             ("known_acc", "old"),
             ("novel_acc", "new"),
-            ("u_few", "u_few"),
+            ("k_many", "k_many"),
+            ("k_med", "k_med"),
             ("k_few", "k_few"),
+            ("u_many", "u_many"),
+            ("u_med", "u_med"),
+            ("u_few", "u_few"),
         ):
             vals = [float(rm[mk]) for rm in restart_metrics if rm.get(mk) is not None and float(rm[mk]) >= 0]
             if vals:
@@ -257,6 +367,11 @@ def evaluate(
         audit("eval_end", audit_split, features, predicted_ids, metrics)
     if return_extras is not None:
         return_extras["predicted_ids"] = predicted_ids
+        return_extras["targets"] = targets
+        if collect_features and cl_feature_batches and ce_feature_batches:
+            return_extras["cl_features"] = np.concatenate(cl_feature_batches, axis=0)
+            return_extras["ce_features"] = np.concatenate(ce_feature_batches, axis=0)
+            return_extras["sample_ids"] = np.concatenate(sample_id_batches, axis=0).reshape(-1)
         if "global" in diagnostic_batches:
             g_pred = np.concatenate(diagnostic_batches["global"])
             has_part = ("fused" in diagnostic_batches) and bool(part_argmax_batches)
@@ -535,6 +650,30 @@ def main(allowed_baseline: str | None = None) -> None:
         action=argparse.BooleanOptionalAction,
         default=None,
         help="Log real-time EffRank and E_in_KnSpan(Kn/Nov) at ep 1,2,5 and eval intervals (auto-ON in v4/v3 modes)",
+    )
+    parser.add_argument(
+        "--eval-du-km5-from",
+        type=int,
+        default=None,
+        help="Run the 5-restart K-means on D_U at every evaluation from this epoch on (default: 50)",
+    )
+    parser.add_argument(
+        "--summary-window-from",
+        type=int,
+        default=50,
+        help="Lower bound of the evaluation-epoch window used for summary.json means (default: 50)",
+    )
+    parser.add_argument(
+        "--dump-features",
+        choices=["off", "final"],
+        default="off",
+        help="Save L2-normalized cl/ce features + labels at the final epoch (features_final.npz)",
+    )
+    parser.add_argument(
+        "--eval-only-ep0",
+        action="store_true",
+        default=False,
+        help="Build the model, skip training, evaluate once at epoch 0 (frozen backbone), write summary.json",
     )
     arguments, _ = parser.parse_known_args()
 
@@ -1111,8 +1250,89 @@ def main(allowed_baseline: str | None = None) -> None:
     )
     v3_ref_novel_centroids: torch.Tensor | None = None
     v3_consensus_history: list[dict[str, Any]] = []
+    eval_du_km5_from = arguments.eval_du_km5_from
+    dump_features = str(arguments.dump_features or "off") == "final"
+    # Window bookkeeping for summary.json: every evaluation record at
+    # epoch >= window_from, plus the final epoch regardless of interval.
+    window_from = int(arguments.summary_window_from)
+    window_records: list[dict[str, Any]] = []
+    final_extras: dict[str, Any] = {}
 
     audit("setup", output_directory, experiment_name, dataset, model, config, arguments, optimizers, teacher)
+
+    if bool(getattr(arguments, "eval_only_ep0", False)):
+        # Frozen-backbone reference point. Used by offline M3 analysis and by
+        # the CUB-LT / ImageNet-100-LT ep0 rows; no training, no checkpoint
+        # selection, no reported "best" number.
+        ep0_extras: dict[str, Any] = {}
+        ep0_test = evaluate(
+            model,
+            dataset.evaluation_loaders["test"],
+            baseline,
+            device,
+            known_class_count,
+            dataset.num_classes,
+            0,
+            method=method,
+            class_counts=metric_class_counts,
+            accuracy_scale=accuracy_scale,
+            empty_metric_value=empty_metric_val,
+            use_fp16=use_fp16_flag,
+            kmeans_backend=arguments.kmeans_backend,
+            kmeans_n_init=arguments.kmeans_n_init,
+            kmeans_max_iter=arguments.kmeans_max_iter,
+            audit_split="test",
+            run_diagnostic_kmeans=True,
+            return_extras=ep0_extras,
+            eval_kmeans_restarts=eval_kmeans_restarts,
+            eval_restart_n_init=arguments.kmeans_n_init,
+            collect_features=True,
+        )
+        ep0_unl = evaluate(
+            model,
+            dataset.evaluation_loaders["unlabeled_train"],
+            baseline,
+            device,
+            known_class_count,
+            dataset.num_classes,
+            0,
+            method=method,
+            class_counts=metric_class_counts,
+            accuracy_scale=accuracy_scale,
+            empty_metric_value=empty_metric_val,
+            use_fp16=use_fp16_flag,
+            kmeans_backend=arguments.kmeans_backend,
+            kmeans_n_init=arguments.kmeans_n_init,
+            kmeans_max_iter=arguments.kmeans_max_iter,
+            audit_split="unlabeled",
+            run_diagnostic_kmeans=False,
+            eval_kmeans_restarts=eval_kmeans_restarts,
+            eval_restart_n_init=arguments.kmeans_n_init,
+        )
+        features_written = _dump_features(output_directory / "features_ep0.npz", ep0_extras)
+        summary = {
+            "experiment_name": experiment_name,
+            "baseline": baseline_name,
+            "dataset_name": dataset_name,
+            "imbalance_ratio": config["data"]["protocol"].get("imbalance_ratio"),
+            "evaluation": "epoch0_frozen_backbone",
+            "total_epochs": 0,
+            "test_epoch0_metrics": ep0_test,
+            "du_epoch0_metrics": ep0_unl,
+            "features_ep0": "features_ep0.npz" if features_written else None,
+            "primary_metric": "epoch0_only",
+        }
+        with summary_path.open("w", encoding="utf-8") as stream:
+            json.dump(summary, stream, indent=2, sort_keys=True)
+        print("\n" + "=" * 78)
+        print("                     EPOCH-0 EVALUATION (frozen backbone)")
+        print("=" * 78)
+        print(_format_eval_line("Disjoint Test:", ep0_test))
+        print(_format_eval_line("Unlabeled Train:", ep0_unl))
+        print(f"Summary JSON:      {summary_path.name}")
+        print("=" * 78 + "\n", flush=True)
+        return
+
     with metrics_path.open("w", encoding="utf-8") as metrics_file:
         for epoch in range(epoch_count):
             audit("begin", epoch)
@@ -1247,7 +1467,18 @@ def main(allowed_baseline: str | None = None) -> None:
                 unl_extras: dict[str, Any] = {}
                 test_extras: dict[str, Any] = {}
                 is_milestone = is_last_epoch or ((epoch + 1) == 50)
-                unl_restarts = eval_kmeans_restarts if (eval_kmeans_restarts > 1 and is_milestone) else 1
+                # D_U: KM-5 only at milestones by default; --eval-du-km5-from
+                # promotes every evaluation from that epoch to the full KM-5
+                # protocol so the window mean uses one estimator everywhere.
+                du_full_protocol = (
+                    eval_du_km5_from is not None
+                    and (epoch + 1) >= int(eval_du_km5_from)
+                )
+                unl_restarts = (
+                    eval_kmeans_restarts
+                    if (eval_kmeans_restarts > 1 and (is_milestone or du_full_protocol))
+                    else 1
+                )
                 test_restarts = eval_kmeans_restarts
                 restart_n_init = arguments.kmeans_n_init if is_milestone else min(2, arguments.kmeans_n_init)
                 record["unlabeled_train"] = evaluate(
@@ -1293,8 +1524,19 @@ def main(allowed_baseline: str | None = None) -> None:
                     return_extras=test_extras,
                     eval_kmeans_restarts=test_restarts,
                     eval_restart_n_init=restart_n_init,
+                    collect_features=(dump_features and is_last_epoch),
                 )
                 t_eval = time.monotonic() - t0_ev
+                if (epoch + 1) >= window_from or is_last_epoch:
+                    window_records.append(
+                        {
+                            "epoch": epoch + 1,
+                            "test": dict(record["test"]),
+                            "unlabeled_train": dict(record["unlabeled_train"]),
+                        }
+                    )
+                if dump_features and is_last_epoch:
+                    final_extras = dict(test_extras)
                 if schedule_auditor is not None:
                     schedule_auditor.log_eval(
                         epoch + 1,
@@ -1462,6 +1704,13 @@ def main(allowed_baseline: str | None = None) -> None:
                 print(f"  [*] Last checkpoint saved to {last_checkpoint_path.name} (epoch {epoch + 1}/{epoch_count})", flush=True)
 
     summary_path = output_directory / f"{experiment_name}.summary.json"
+    window_means, window_epochs = _window_means(window_records, window_from)
+    features_path = output_directory / "features_final.npz"
+    features_written = False
+    if dump_features and final_extras:
+        features_written = _dump_features(features_path, final_extras)
+        if features_written:
+            print(f"[FEATURES] Wrote {features_path.name} (test cl/ce features + labels)", flush=True)
     summary_data = {
         "experiment_name": experiment_name,
         "baseline": baseline_name,
@@ -1469,10 +1718,20 @@ def main(allowed_baseline: str | None = None) -> None:
         "dataset_name": dataset_name,
         "imbalance_ratio": config["data"]["protocol"].get("imbalance_ratio"),
         "total_epochs": epoch_count,
-        "best_unlabeled_epoch": best_unl_epoch,
-        "best_test_epoch": best_test_epoch,
-        "best_unlabeled_train_metrics": best_unl_metrics,
-        "best_test_metrics": best_test_metrics,
+        # Primary metric (fixed before launch): mean over evaluation epochs
+        # >= window_from, on test and D_U, for every KM-5 metric that exists.
+        "primary_metric": "km5_window_mean_epochs_ge_%d" % window_from,
+        "window_from_epoch": window_from,
+        "window_eval_epochs": window_epochs,
+        "window_means": window_means,
+        "features_final": str(features_path.name) if features_written else None,
+        # Secondary only: never used to pick a reported number.
+        "best_epoch_secondary": {
+            "best_unlabeled_epoch": best_unl_epoch,
+            "best_test_epoch": best_test_epoch,
+            "best_unlabeled_train_metrics": best_unl_metrics,
+            "best_test_metrics": best_test_metrics,
+        },
         "final_test_metrics": final_test_metrics,
         "final_unlabeled_train_metrics": final_unl_metrics,
         "checkpoint_final": str(checkpoint_path.name),
@@ -1504,21 +1763,6 @@ def main(allowed_baseline: str | None = None) -> None:
         summary_data["v3_consensus_history"] = v3_consensus_history
     with summary_path.open("w", encoding="utf-8") as stream:
         json.dump(summary_data, stream, indent=2, sort_keys=True)
-
-    def _format_eval_line(label: str, m: dict[str, Any]) -> str:
-        if not m:
-            return f"  {label:<18} (No evaluation record)"
-        all_v = m.get("all_acc", 0.0)
-        k_v = m.get("known_acc", 0.0)
-        n_v = m.get("novel_acc", 0.0)
-        h_v = m.get("h_score", 0.0)
-        line = f"  {label:<18} All: {all_v:6.2f}% | Known: {k_v:6.2f}% | Novel: {n_v:6.2f}% | H-Score: {h_v:6.2f}%"
-        if "k_many" in m and m["k_many"] is not None and m["k_many"] >= 0:
-            line += (
-                f"\n    Shot Breakdown:   Known [Many: {m.get('k_many', 0.0):.2f}, Med: {m.get('k_med', 0.0):.2f}, Few: {m.get('k_few', 0.0):.2f}]"
-                f"\n                      Novel [Many: {m.get('u_many', 0.0):.2f}, Med: {m.get('u_med', 0.0):.2f}, Few: {m.get('u_few', 0.0):.2f}]"
-            )
-        return line
 
     print("\n" + "=" * 78)
     print("                      PROTOTAIL TRAINING SUMMARY")

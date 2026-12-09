@@ -497,6 +497,10 @@ def main() -> None:
     parser.add_argument("--bia-weight", type=float, default=None, help="Weight for BIA nuclear-norm loss")
     parser.add_argument("--disable-tf32", action=argparse.BooleanOptionalAction, default=None, help="Disable TF32 for T4 <-> A6000 parity")
     parser.add_argument("--rank-audit", action=argparse.BooleanOptionalAction, default=None, help="Enable real-time EffRank / E_in_KnSpan audit")
+    parser.add_argument("--eval-du-km5-from", type=int, default=None, help="Run 5-restart KMeans on D_U at every eval from this epoch")
+    parser.add_argument("--summary-window-from", type=int, default=None, help="Lower bound epoch of the summary.json window mean")
+    parser.add_argument("--dump-features", choices=["off", "final"], default=None, help="Dump L2-normalized cl/ce features at the final epoch")
+    parser.add_argument("--eval-only-ep0", action="store_true", default=False, help="Build the model, skip training, evaluate once at epoch 0")
     parser.add_argument(
         "--use-momentum-teacher",
         "--use_momentum_teacher",
@@ -707,6 +711,14 @@ def main() -> None:
         cmd.append("--rank-audit")
     elif getattr(args, "rank_audit", None) is False:
         cmd.append("--no-rank-audit")
+    if getattr(args, "eval_du_km5_from", None) is not None:
+        cmd.extend(["--eval-du-km5-from", str(args.eval_du_km5_from)])
+    if getattr(args, "summary_window_from", None) is not None:
+        cmd.extend(["--summary-window-from", str(args.summary_window_from)])
+    if getattr(args, "dump_features", None):
+        cmd.extend(["--dump-features", str(args.dump_features)])
+    if getattr(args, "eval_only_ep0", False):
+        cmd.append("--eval-only-ep0")
     if getattr(args, "use_momentum_teacher", None) is True:
         cmd.append("--use-momentum-teacher")
     elif getattr(args, "use_momentum_teacher", None) is False:
