@@ -262,8 +262,13 @@ class CUBLongTailAdapter:
         image_size = int(data_config.get("image_size", 224))
         crop_pct = float(data_config.get("crop_pct", 0.875))
 
+        # split_tag keeps a new protocol (e.g. ssb known-class split) from
+        # overwriting the legacy cub200_k{K}_imb{IR} directory, whose known
+        # classes are always 1..K.
+        split_tag = str(protocol_config.get("split_tag", "") or "").strip()
+        tag_part = f"{split_tag}_" if split_tag else ""
         split_directory = Path(data_config["splits_root"]) / (
-            f"cub200_k{known_class_count}_imb{imbalance_ratio}"
+            f"cub200_{tag_part}k{known_class_count}_imb{imbalance_ratio}"
         )
         labeled_indices = _load_split_tensor(
             split_directory / "l_k_uq_idxs.pt"
