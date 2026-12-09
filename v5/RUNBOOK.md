@@ -38,7 +38,41 @@ Each run writes into `outputs/`:
 
 ## 2. Launch on Kaggle (wave 1)
 
-### 2.1 Build the kernels
+### 2.0 Single-exp mode (drop-in for prototail-kit/kaggle_push.py)
+
+`tools/kaggle_wave1.py` also speaks the old launcher's CLI, so a dispatcher
+that already calls `kaggle_push.py --exp ... --seed ... --tag ...` only has to
+swap the script path. **Do not keep using `prototail-kit/kaggle_push.py` for
+these runs**: it rebuilds the frozen v4 bundle (bundle `a2fca907` / `3a039869`
+plus the four patches) and therefore does not contain C2–C10. Any `--proto*`,
+`--eval-du-km5-from`, `--dump-features`, `--recipe` flag would fail there.
+
+```bash
+python tools/kaggle_wave1.py --exp m1-lpft --seed 0 --tag step1 --owner <kaggle-user>
+python tools/kaggle_wave1.py --exp d --dataset cub --seed 1 --tag s1 --owner <kaggle-user>
+python tools/kaggle_wave1.py --exp m2-p0-ta-ca --seed 0 --tag w1 --owner <kaggle-user> --push
+```
+
+| `--exp` | Aliases accepted | What runs |
+|---|---|---|
+| `r1` | `e1-bacon`, `bacon` | BaCon, no teacher |
+| `r2` | | R1 + EMA teacher |
+| `hw` | | R2 + head warmup, bb_lr_scale 1.0 |
+| `m1` | `m1-lpft`, `lpft` | R2 + LP-FT (0.2) |
+| `m2` | `m2-gated`, `m2-full` | M1 + gated ep0 distill (cl005) |
+| `p0` | `prototype`, `proto` | R1 + P0 |
+| `m1-p0` | `docx-b` | M1 + P0 |
+| `m2-p0` | | M2 + P0 |
+| `c` | `docx-c` | R1 + P0 + TA |
+| `d` | `docx-d` | R1 + P0 + TA + CA |
+| `m2-p0-ta-ca` | | M2 + P0 + TA + CA |
+| `ep0` | | `--eval-only-ep0` |
+
+`--dataset {in100,cub}`, `--epochs` (default 100), `--seed`, `--tag`,
+`--owner`, `--out`, `--private`, `--push`. The bundle SHA256 is printed and is
+now reproducible across checkouts (fixed ZIP timestamps).
+
+### 2.1 Build the wave-1 kernels
 
 ```bash
 python tools/kaggle_wave1.py --list                       # show the 18 rows
