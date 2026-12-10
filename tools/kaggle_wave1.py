@@ -45,14 +45,15 @@ DOCKER_IMAGE = (
 DATASET_SOURCES = ["nguyntrnminhtm/gcd-data", "minhtmnguyntrn/imagenet100-cmc"]
 
 # Every run pays the same eval cost; the common block mirrors the spec's
-# "Common ImageNet-100-LT arguments".
+# "Common ImageNet-100-LT arguments". NOTE: --epochs and --eval-interval are
+# NOT here — the runner already passes them from --epochs, and a second copy
+# here silently overrode it (argparse keeps the last value), which made the
+# 200-epoch run stop at 100.
 IN100_COMMON = [
     "--baseline", "bacon",
     "--dataset-slug", "minhtmnguyntrn/imagenet100-cmc",
     "--dataset-name", "imagenet100",
     "--imb-ratio", "20",
-    "--epochs", "100",
-    "--eval-interval", "10",
     "--batch-size", "128",
     "--kmeans-backend", "sklearn_cpu",
     "--disable-tf32",
@@ -65,8 +66,6 @@ CUB_COMMON = [
     "--baseline", "bacon",
     "--dataset-name", "cub",
     "--imb-ratio", "20",
-    "--epochs", "100",
-    "--eval-interval", "10",
     "--batch-size", "128",
     "--kmeans-backend", "sklearn_cpu",
     "--disable-tf32",

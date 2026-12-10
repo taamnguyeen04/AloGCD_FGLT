@@ -49,10 +49,15 @@ class Observer:
     def __init__(self):
         self.enabled = True
         self.disabled_events = set()
+        # Set False by setup() for runs without a ProtoTail module; every later
+        # event is a no-op instead of raising on missing attributes.
+        self.active = True
 
     @torch.no_grad()
     def __call__(self, event, *args):
         if not self.enabled or event in self.disabled_events:
+            return
+        if not self.active and event != "setup":
             return
         try:
             if event == 'begin':
@@ -91,6 +96,14 @@ class Observer:
         os.replace(tmp, path)
 
     def setup(self, output, run, dataset, model, config, args, optimizers, teacher):
+        # These diagnostics track the prototype bank; runs without a ProtoTail
+        # plugin (r1/r2/hw/m1/m2) have nothing to track. Returning early keeps a
+        # harmless AttributeError out of every such log.
+        if not hasattr(model, "prototail"):
+            print("[diagnostics] skipped: no ProtoTail module in this run", flush=True)
+            self.active = False
+            return
+        self.active = True
         self.root = Path(output) / (run + '.diagnostics')
         if self.root.exists():
             self.root=self.root.with_name(self.root.name + '-' + str(time.time_ns()))

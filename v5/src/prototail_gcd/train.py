@@ -1438,7 +1438,15 @@ def main(allowed_baseline: str | None = None) -> None:
         else (
             int(v4_spec.eval_kmeans_restarts)
             if v4_spec is not None
-            else (int(v3_spec.eval_kmeans_restarts) if v3_spec is not None else 1)
+            else (
+                int(v3_spec.eval_kmeans_restarts)
+                if v3_spec is not None
+                # Spec ground rule 4: KM-5 is the primary estimator everywhere.
+                # Recipes that do not set a --v4/--v3 mode (r1, r2, c, d) used
+                # to fall back to a single KMeans, which silently produced a
+                # summary.json with no window_means at all.
+                else 5
+            )
         )
     )
     v3_ref_novel_centroids: torch.Tensor | None = None
