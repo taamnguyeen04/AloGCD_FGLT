@@ -409,7 +409,9 @@ def _build_one(
 
 def build_exp(args, bundle: bytes) -> Path:
     tag = args.tag or datetime.now(timezone.utc).strftime("%Y%m%d-%H%M%S")
-    out_dir = args.out or Path("build") / f"pt-{_resolve_exp(args.exp)}-{args.dataset}-s{args.seed}-{tag}"
+    # --out is the ROOT directory; _write_kernel appends the slug, so the push
+    # directory is <root>/<slug> and is never nested twice.
+    root = args.out or Path("build")
     return _build_one(
         owner=args.owner,
         exp_key=args.exp,
@@ -417,7 +419,7 @@ def build_exp(args, bundle: bytes) -> Path:
         seed=args.seed,
         tag=tag,
         epochs=args.epochs,
-        out_dir=out_dir,
+        out_dir=root,
         private=args.private,
         bundle_b64=base64.b64encode(bundle).decode("ascii"),
         bundle_sha=hashlib.sha256(bundle).hexdigest(),
@@ -451,7 +453,10 @@ def main() -> None:
     parser.add_argument("--owner", help="Kaggle username (default: auto-detect from ~/.kaggle/kaggle.json)")
     parser.add_argument("--out", type=Path, default=None)
     parser.add_argument("--private", action="store_true", help="Keep kernels private")
-    parser.add_argument("--push", action="store_true", help="Run `kaggle kernels push` for each kernel")
+    parser.add_argument("--push", action="store_true",
+                        help="Deprecated: pushing is the default; kept for compatibility")
+    parser.add_argument("--dry-run", action="store_true",
+                        help="Build the kernel(s) but do NOT push (same as kaggle_push.py --dry-run)")
     parser.add_argument("--only", action="append", default=None, help="Restrict to these slugs (repeatable)")
     parser.add_argument("--list", action="store_true", help="Print the matrix and exit")
     # --- exp mode (compatible with prototail-kit/kaggle_push.py) ---
@@ -504,12 +509,19 @@ def main() -> None:
                     split_tag=getattr(args, "split_tag", None),
                 )
             )
-        if args.push:
+        should_push = not args.dry_run
+        if should_push:
             for kernel in kernels:
+                print(f"[Push] {kernel.name}")
                 subprocess.run(["kaggle", "kernels", "push", "-p", str(kernel)], check=True)
-        print(f"\n{len(kernels)} kernel(s) built. Push with --push, or:")
-        for kernel in kernels:
-            print(f"  kaggle kernels push -p {kernel}")
+                subprocess.run(
+                    ["kaggle", "kernels", "status", f"{owner}/{kernel.name}"], check=True
+                )
+            print(f"\n{len(kernels)} kernel(s) pushed.")
+        else:
+            print(f"\n[DRY RUN] {len(kernels)} kernel(s) built, nothing pushed. Push with:")
+            for kernel in kernels:
+                print(f"  kaggle kernels push -p {kernel}")
         return
 
     if args.exp:
@@ -517,11 +529,12 @@ def main() -> None:
         args.owner = owner
         bundle = _bundle_bytes()
         kernel = build_exp(args, bundle)
-        if args.push:
+        if not args.dry_run:
+            print(f"\n[Push] kaggle kernels push -p {kernel}")
             subprocess.run(["kaggle", "kernels", "push", "-p", str(kernel)], check=True)
             subprocess.run(["kaggle", "kernels", "status", f"{owner}/{kernel.name}"], check=True)
         else:
-            print("\nDry build only. Push with:")
+            print("\n[DRY RUN] built only. Push with:")
             print(f"  kaggle kernels push -p {kernel}")
         return
 
@@ -564,13 +577,13 @@ def main() -> None:
         built.append(kernel)
         print(f"[Built] {kernel.relative_to(args.out.parent.parent) if args.out.parent.parent in kernel.parents else kernel}")
 
-    if args.push:
+    if not args.dry_run:
         for kernel in built:
             print(f"[Push] {kernel.name}")
             subprocess.run(["kaggle", "kernels", "push", "-p", str(kernel)], check=True)
-
-    print(f"\nDone. {len(built)} kernel(s) under {args.out}")
-    if not args.push:
+        print(f"\nDone. {len(built)} kernel(s) pushed from {args.out}")
+    else:
+        print(f"\n[DRY RUN] {len(built)} kernel(s) built under {args.out}")
         print("Push one with:  kaggle kernels push -p <kernel dir>")
         print("Check status:   kaggle kernels status <owner>/<slug>")
 

@@ -80,7 +80,7 @@ def test_cli_builds_one_kernel(tmp_path=None):
             [
                 sys.executable, str(TOOLS / "kaggle_wave1.py"),
                 "--owner", "testuser", "--out", str(out),
-                "--only", "ijcai-w1-cub-ep0",
+                "--only", "ijcai-w1-cub-ep0", "--dry-run",
             ],
             capture_output=True, text=True,
         )

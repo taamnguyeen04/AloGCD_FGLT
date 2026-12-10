@@ -48,10 +48,14 @@ plus the four patches) and therefore does not contain C2–C10. Any `--proto*`,
 `--eval-du-km5-from`, `--dump-features`, `--recipe` flag would fail there.
 
 ```bash
-python tools/kaggle_wave1.py --exp m1-lpft --seed 0 --tag step1 --owner <kaggle-user>
-python tools/kaggle_wave1.py --exp d --dataset cub --seed 1 --tag s1 --owner <kaggle-user>
-python tools/kaggle_wave1.py --exp m2-p0-ta-ca --seed 0 --tag w1 --owner <kaggle-user> --push
+python tools/kaggle_wave1.py --exp m1-lpft --seed 0 --tag step1
+python tools/kaggle_wave1.py --exp d --dataset cub --seed 1 --tag s1
+python tools/kaggle_wave1.py --exp m2-p0-ta-ca --seed 0 --tag w1
 ```
+
+Like `kaggle_push.py`, a run **pushes by default** (build → `kaggle kernels
+push` → `kaggle kernels status`). Add `--dry-run` to only build. The kernel
+directory is `<out>/<slug>` (default `build/<slug>`), never nested twice.
 
 | `--exp` | Aliases accepted | What runs |
 |---|---|---|
@@ -69,8 +73,8 @@ python tools/kaggle_wave1.py --exp m2-p0-ta-ca --seed 0 --tag w1 --owner <kaggle
 | `ep0` | | `--eval-only-ep0` |
 
 `--dataset {in100,cub}`, `--epochs` (default 100), `--seed`, `--tag`,
-`--owner`, `--out`, `--private`, `--push`. The bundle SHA256 is printed and is
-now reproducible across checkouts (fixed ZIP timestamps).
+`--split-tag`, `--out` (root dir), `--private`, `--dry-run`. The bundle SHA256
+is printed and is reproducible across checkouts (fixed ZIP timestamps).
 
 ### 2.1 Build the wave-1 kernels
 

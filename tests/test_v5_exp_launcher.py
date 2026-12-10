@@ -55,13 +55,15 @@ def test_exp_cli_builds_kernel_with_recipe():
             [
                 sys.executable, str(TOOLS / "kaggle_wave1.py"),
                 "--exp", "m1-lpft", "--seed", "0", "--tag", "step1",
-                "--owner", "tester", "--out", str(out),
+                "--owner", "tester", "--out", str(out), "--dry-run",
             ],
             capture_output=True, text=True,
         )
         assert proc.returncode == 0, proc.stderr
+        # --out is the root; the kernel dir is root/<slug> (no double nesting).
         kernel = out / "pt-m1-in100-s0-step1"
         assert kernel.is_dir(), list(out.iterdir())
+        assert not (kernel / "pt-m1-in100-s0-step1").exists(), "double-nested path"
         meta = json.loads((kernel / "kernel-metadata.json").read_text(encoding="utf-8"))
         assert meta["id"] == "tester/pt-m1-in100-s0-step1"
         runner = (kernel / "run_script.py").read_text(encoding="utf-8")
@@ -69,9 +71,31 @@ def test_exp_cli_builds_kernel_with_recipe():
         assert "--eval-du-km5-from" in runner
         assert "--dump-features" in runner
         assert "--v4-mode" not in runner
+        assert "DRY RUN" in proc.stdout
     finally:
         if out.exists():
             shutil.rmtree(out)
+
+
+def test_push_is_the_default():
+    """kaggle_push.py pushes unless --dry-run; this launcher must match."""
+    import inspect
+
+    source = inspect.getsource(wave1.main)
+    assert "if not args.dry_run:" in source
+    # A bare --exp run must reach the push branch.
+    assert '"kaggle", "kernels", "push"' in source
+
+
+def test_dry_run_flag_exists():
+    import subprocess
+
+    text = subprocess.run(
+        [sys.executable, str(TOOLS / "kaggle_wave1.py"), "--help"],
+        capture_output=True, text=True,
+    ).stdout
+    assert "--dry-run" in text
+    assert "--push" in text
 
 
 def test_exp_cub_dataset():
@@ -83,7 +107,7 @@ def test_exp_cub_dataset():
             [
                 sys.executable, str(TOOLS / "kaggle_wave1.py"),
                 "--exp", "d", "--dataset", "cub", "--seed", "1", "--tag", "s1",
-                "--owner", "tester", "--out", str(out),
+                "--owner", "tester", "--out", str(out), "--dry-run",
             ],
             capture_output=True, text=True,
         )
