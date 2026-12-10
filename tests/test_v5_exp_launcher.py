@@ -83,8 +83,10 @@ def test_push_is_the_default():
 
     source = inspect.getsource(wave1.main)
     assert "if not args.dry_run:" in source
-    # A bare --exp run must reach the push branch.
-    assert '"kaggle", "kernels", "push"' in source
+    # The push helper is the only thing that shells out to the kaggle CLI.
+    helper = inspect.getsource(wave1._run_kaggle)
+    assert '"kaggle", "kernels", "push"' in helper
+    assert "if not args.dry_run:" in source.split("if args.exp:")[1]
 
 
 def test_dry_run_flag_exists():

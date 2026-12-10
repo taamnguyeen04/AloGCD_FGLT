@@ -407,6 +407,28 @@ def _build_one(
     return kernel
 
 
+def _run_kaggle(kernel_dir: Path, *, owner: str, slug: str) -> None:
+    """Push one kernel, then report its status.
+
+    The push is fatal on failure (that is the point of the command); the status
+    query is informational only, because a freshly pushed kernel often has no
+    status yet and that must not fail the whole run.
+    """
+    try:
+        subprocess.run(["kaggle", "kernels", "push", "-p", str(kernel_dir)], check=True)
+    except FileNotFoundError:
+        raise SystemExit(
+            "`kaggle` CLI not found on PATH. Install it (pip install kaggle) and "
+            "create ~/.kaggle/kaggle.json, or re-run with --dry-run to only build."
+        )
+    except subprocess.CalledProcessError as exc:
+        raise SystemExit(f"kaggle kernels push failed (exit {exc.returncode}).") from None
+    try:
+        subprocess.run(["kaggle", "kernels", "status", f"{owner}/{slug}"], check=False)
+    except FileNotFoundError:
+        pass
+
+
 def build_exp(args, bundle: bytes) -> Path:
     tag = args.tag or datetime.now(timezone.utc).strftime("%Y%m%d-%H%M%S")
     # --out is the ROOT directory; _write_kernel appends the slug, so the push
@@ -513,10 +535,7 @@ def main() -> None:
         if should_push:
             for kernel in kernels:
                 print(f"[Push] {kernel.name}")
-                subprocess.run(["kaggle", "kernels", "push", "-p", str(kernel)], check=True)
-                subprocess.run(
-                    ["kaggle", "kernels", "status", f"{owner}/{kernel.name}"], check=True
-                )
+                _run_kaggle(kernel, owner=owner, slug=kernel.name)
             print(f"\n{len(kernels)} kernel(s) pushed.")
         else:
             print(f"\n[DRY RUN] {len(kernels)} kernel(s) built, nothing pushed. Push with:")
@@ -531,8 +550,7 @@ def main() -> None:
         kernel = build_exp(args, bundle)
         if not args.dry_run:
             print(f"\n[Push] kaggle kernels push -p {kernel}")
-            subprocess.run(["kaggle", "kernels", "push", "-p", str(kernel)], check=True)
-            subprocess.run(["kaggle", "kernels", "status", f"{owner}/{kernel.name}"], check=True)
+            _run_kaggle(kernel, owner=owner, slug=kernel.name)
         else:
             print("\n[DRY RUN] built only. Push with:")
             print(f"  kaggle kernels push -p {kernel}")
@@ -580,7 +598,7 @@ def main() -> None:
     if not args.dry_run:
         for kernel in built:
             print(f"[Push] {kernel.name}")
-            subprocess.run(["kaggle", "kernels", "push", "-p", str(kernel)], check=True)
+            _run_kaggle(kernel, owner=args.owner, slug=kernel.name)
         print(f"\nDone. {len(built)} kernel(s) pushed from {args.out}")
     else:
         print(f"\n[DRY RUN] {len(built)} kernel(s) built under {args.out}")
