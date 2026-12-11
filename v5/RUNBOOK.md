@@ -119,8 +119,30 @@ python tools/kaggle_wave1.py --owner <kaggle-user> --push --only ijcai-w1-cub-r1
 | `ijcai-w1-cub-m2-p0-ta-ca` | CUB-LT | `--recipe m2 --proto p0 --proto-ta --proto-ca` |
 | `ijcai-w1-cub-ep0` | CUB-LT | `--eval-only-ep0` |
 
-## 3. CUB-LT split
+## 3. Candidate prototypes (NCD_GCD (1).docx)
 
+That document is a separate task: three independent patches (A/B/C) on **one**
+source snapshot, hard-coded hashes, not part of the wave-1 matrix.
+
+```bash
+python tools/ijcai_candidates.py \
+    --docx "C:/Users/tam/Downloads/NCD_GCD (1).docx" \
+    --pull-ref nguyeentaam/pt-r2-p0-in100-s0-doca2 \
+    --out build/candidates
+```
+
+The tool pulls the source kernel, checks `BUNDLE_B64` sha256 equals
+`f95073aa…` and `prototail.py` equals `6c7ce8ab…`, applies exactly one patch
+per candidate, asserts the patched hashes (`1787e25f…`, `e0aaac10…`,
+`72d66e8f…`), runs the document's synthetic smoke test, then writes three
+kernel directories. `--push` pushes them; `--owners A:acct1,B:acct2,C:acct3`
+assigns one account per candidate.
+
+Windows: patches are applied with `git -c core.autocrlf=false apply`. Without
+it `git apply` writes CRLF and every hash mismatches even though the patch is
+correct.
+
+## 4. CUB-LT split
 The spec's CUB-LT protocol uses the SSB known-class split, not "classes 1..K".
 Generate it once, then pass `split_tag: ssb`:
 
