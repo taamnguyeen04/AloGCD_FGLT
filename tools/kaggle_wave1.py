@@ -297,6 +297,48 @@ BATCHES: dict[str, dict[str, object]] = {
         ],
         "gate": "Same window-mean criterion. SimGCD is a separate smoke run afterwards.",
     },
+    # ------------------------------------------------------------------
+    # Flush runs for a tight deadline with spare quota. Everything here is a
+    # cell that is still missing; do not add configs already measured
+    # (m1-p0 s0, r2-p0 s0, r1-p0-ta s0, r1-p0-ta-ca s0 are done).
+    # ------------------------------------------------------------------
+    "4-flush-in100": {
+        "title": "Flush A - ImageNet-100-LT: 3 seeds on the two deciding recipes, plus the missing ladder cells",
+        "runs": [
+            # decisive: does P0 add anything on the strongest recipe?
+            ("m2", "in100", 0, "f0"),
+            ("m2-p0", "in100", 0, "f0"),
+            ("m2", "in100", 1, "f1"),
+            ("m2-p0", "in100", 1, "f1"),
+            ("m2", "in100", 2, "f2"),
+            ("m2-p0", "in100", 2, "f2"),
+            # ladder cells with no result yet
+            ("r1", "in100", 0, "fl"),
+            ("r2", "in100", 0, "fl"),
+            ("hw", "in100", 0, "fl"),
+            ("m1", "in100", 0, "fl"),
+            ("p0", "in100", 0, "fl"),
+            # TA vs CA isolation on the best base
+            ("m2-p0-ta", "in100", 0, "fl"),
+            ("m2-p0-ta-ca", "in100", 0, "fl"),
+        ],
+        "gate": "Compare m2-p0 vs m2 per seed; m2-p0-ta vs m2-p0-ta-ca isolates CA.",
+    },
+    "5-flush-cub": {
+        "title": "Flush B - CUB-LT ladder + P0/TA/CA (LEGACY split until cub_osr_splits.pkl exists)",
+        "runs": [
+            ("r1", "cub", 0, "fl"),
+            ("r2", "cub", 0, "fl"),
+            ("hw", "cub", 0, "fl"),
+            ("m1", "cub", 0, "fl"),
+            ("m2", "cub", 0, "fl"),
+            ("p0", "cub", 0, "fl"),
+            ("m1-p0", "cub", 0, "fl"),
+            ("r1-p0-ta-ca", "cub", 0, "fl"),
+            ("m2-p0-ta-ca", "cub", 0, "fl"),
+        ],
+        "gate": "Internally comparable only; tag results legacy until the SSB split exists.",
+    },
 }
 
 # `r1-p0-ta` is spelled out rather than aliased because the docx C row uses it.
@@ -336,6 +378,10 @@ EXP_SPECS: dict[str, tuple[list[str], str]] = {
     "m2-p0-ta-ca": (
         ["--recipe", "m2", "--proto", "p0", "--proto-ta", "--proto-ca"],
         "M2 + P0 + TA + CA",
+    ),
+    "m2-p0-ta": (
+        ["--recipe", "m2", "--proto", "p0", "--proto-ta"],
+        "M2 + P0 + TA (no CA)",
     ),
     "ep0": (["--eval-only-ep0"], "Epoch-0 frozen reference (no training)"),
 }
