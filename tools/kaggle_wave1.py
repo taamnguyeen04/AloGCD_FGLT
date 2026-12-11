@@ -44,16 +44,12 @@ DOCKER_IMAGE = (
 )
 DATASET_SOURCES = ["nguyntrnminhtm/gcd-data", "minhtmnguyntrn/imagenet100-cmc"]
 
-# Every run pays the same eval cost; the common block mirrors the spec's
-# "Common ImageNet-100-LT arguments". NOTE: --epochs and --eval-interval are
-# NOT here — the runner already passes them from --epochs, and a second copy
-# here silently overrode it (argparse keeps the last value), which made the
-# 200-epoch run stop at 100.
+# Per-dataset launch block. --epochs/--eval-interval/--imb-ratio/--seed are
+# added by the builder, so they must not appear here.
 IN100_COMMON = [
     "--baseline", "bacon",
     "--dataset-slug", "minhtmnguyntrn/imagenet100-cmc",
     "--dataset-name", "imagenet100",
-    "--imb-ratio", "20",
     "--batch-size", "128",
     "--kmeans-backend", "sklearn_cpu",
     "--disable-tf32",
@@ -65,7 +61,6 @@ IN100_COMMON = [
 CUB_COMMON = [
     "--baseline", "bacon",
     "--dataset-name", "cub",
-    "--imb-ratio", "20",
     "--batch-size", "128",
     "--kmeans-backend", "sklearn_cpu",
     "--disable-tf32",
@@ -73,6 +68,53 @@ CUB_COMMON = [
     "--eval-du-km5-from", "50",
     "--dump-features", "final",
 ]
+
+# CIFAR-100 downloads itself (torchvision CIFAR100(download=True)), so no extra
+# Kaggle dataset is needed. NOTE: this pipeline uses DINOv2 ViT-B/14 for every
+# dataset, so CIFAR numbers are internally comparable only, not to the ResNet
+# tables in the BaCon/SimGCD papers.
+CIFAR100_COMMON = [
+    "--baseline", "bacon",
+    "--dataset-name", "cifar100",
+    "--batch-size", "256",
+    "--kmeans-backend", "sklearn_cpu",
+    "--disable-tf32",
+    "--rank-audit",
+    "--eval-du-km5-from", "50",
+    "--dump-features", "final",
+]
+
+# Herbarium 19 needs the 341-class image folders as a mounted Kaggle dataset;
+# it is not part of gcd-data. Requires --dataset-slug for that dataset.
+HERBARIUM_COMMON = [
+    "--baseline", "bacon",
+    "--dataset-name", "herbarium19",
+    "--batch-size", "128",
+    "--kmeans-backend", "sklearn_cpu",
+    "--disable-tf32",
+    "--rank-audit",
+    "--eval-du-km5-from", "50",
+    "--dump-features", "final",
+]
+
+DATASET_COMMON = {
+    "in100": IN100_COMMON,
+    "cub": CUB_COMMON,
+    "cifar100": CIFAR100_COMMON,
+    "herbarium19": HERBARIUM_COMMON,
+}
+DATASET_SLUG = {
+    "in100": "minhtmnguyntrn/imagenet100-cmc",
+    "cub": "nguyntrnminhtm/gcd-data",
+    "cifar100": "nguyntrnminhtm/gcd-data",
+    "herbarium19": "nguyntrnminhtm/gcd-data",
+}
+DATASET_SPLIT_PREFIX = {
+    "cub": ("cub200_",),
+    "cifar100": ("cifar100_",),
+    "herbarium19": ("herbarium19_",),
+}
+DEFAULT_EPOCHS = {"in100": 100, "cub": 100, "cifar100": 200, "herbarium19": 200}
 
 # (slug, description, dataset, recipe flags). Seeds are expanded below.
 WAVE1 = [
@@ -110,12 +152,11 @@ IN100_EXTRA_SEEDS = [
 ]
 
 BUNDLE_FILES = ("kaggle_train.py", "configs", "splits", "src")
-# CUB family splits are ~30 KB each and are NOT in the Kaggle gcd-data image,
-# so a CUB kernel must carry them or train.py dies on a missing
-# cub200_k100_imb{IR}/l_k_uq_idxs.pt. They live at <repo>/data_uq_idxs; only
-# cub200_* is bundled (the whole dir is 5 MB of unrelated datasets).
+# Split dirs per dataset are ~30 KB each and are NOT in the Kaggle gcd-data
+# image, so a kernel must carry them or train.py dies on a missing
+# <dataset>/l_k_uq_idxs.pt. Only the requested dataset's prefix is bundled
+# (the whole data_uq_idxs is 5 MB of unrelated datasets).
 SPLIT_SOURCE_ROOT = REPO / "data_uq_idxs"
-BUNDLE_SPLIT_PREFIXES = ("cub200_",)
 
 
 def _add_to_archive(archive: zipfile.ZipFile, path: Path, rel: str) -> None:
@@ -131,7 +172,11 @@ def _add_to_archive(archive: zipfile.ZipFile, path: Path, rel: str) -> None:
     archive.writestr(info, path.read_bytes())
 
 
-def _bundle_bytes(include_cub_splits: bool = False) -> bytes:
+def _bundle_bytes(include_cub_splits: bool = False, include_splits_for=None) -> bytes:
+    wanted = set(include_splits_for or ())
+    if include_cub_splits:
+        wanted.add("cub")
+    prefixes = tuple(p for d in wanted for p in DATASET_SPLIT_PREFIX.get(d, ()))
     buffer = io.BytesIO()
     with zipfile.ZipFile(buffer, "w", zipfile.ZIP_DEFLATED) as archive:
         for name in BUNDLE_FILES:
@@ -146,10 +191,10 @@ def _bundle_bytes(include_cub_splits: bool = False) -> bytes:
                     _add_to_archive(
                         archive, child, child.relative_to(V5).as_posix()
                     )
-        if include_cub_splits:
+        if prefixes:
             if not SPLIT_SOURCE_ROOT.is_dir():
                 raise SystemExit(
-                    f"CUB kernels need {SPLIT_SOURCE_ROOT} (cub200_* split dirs) but it is missing"
+                    f"kernels for {sorted(wanted)} need {SPLIT_SOURCE_ROOT} (split dirs) but it is missing"
                 )
             for child in sorted(SPLIT_SOURCE_ROOT.rglob("*")):
                 rel = child.relative_to(REPO)
@@ -157,7 +202,7 @@ def _bundle_bytes(include_cub_splits: bool = False) -> bytes:
                     child.is_file()
                     and len(rel.parts) >= 3
                     and rel.parts[0] == "data_uq_idxs"
-                    and rel.parts[1].startswith(BUNDLE_SPLIT_PREFIXES)
+                    and rel.parts[1].startswith(prefixes)
                 ):
                     _add_to_archive(archive, child, rel.as_posix())
     return buffer.getvalue()
@@ -202,7 +247,8 @@ sys.exit(result.returncode)
 '''
 
 
-def _write_kernel(out_dir: Path, owner: str, slug: str, runner: str, private: bool) -> Path:
+def _write_kernel(out_dir: Path, owner: str, slug: str, runner: str, private: bool,
+                  extra_datasets: list[str] | None = None) -> Path:
     kernel = out_dir / slug
     kernel.mkdir(parents=True, exist_ok=True)
     (kernel / "run_script.py").write_text(runner, encoding="utf-8")
@@ -217,7 +263,7 @@ def _write_kernel(out_dir: Path, owner: str, slug: str, runner: str, private: bo
         "machine_shape": "NvidiaTeslaT4",
         "enable_internet": True,
         "docker_image": DOCKER_IMAGE,
-        "dataset_sources": DATASET_SOURCES,
+        "dataset_sources": list(DATASET_SOURCES) + list(extra_datasets or []),
         "competition_sources": [],
         "kernel_sources": [],
     }
@@ -403,6 +449,14 @@ EXP_SPECS: dict[str, tuple[list[str], str]] = {
         ["--recipe", "m2", "--proto", "p0", "--proto-ta"],
         "M2 + P0 + TA (no CA)",
     ),
+    "m2-p0-tail": (
+        ["--recipe", "m2", "--proto", "p0", "--proto-tail"],
+        "M2 + P0 + tail-aware capacity (L_cap on)",
+    ),
+    "r1-p0-tail": (
+        ["--recipe", "r1", "--proto", "p0", "--proto-tail"],
+        "R1 + P0 + tail-aware capacity (L_cap on)",
+    ),
     "ep0": (["--eval-only-ep0"], "Epoch-0 frozen reference (no training)"),
 }
 
@@ -448,25 +502,31 @@ def _build_one(
     bundle_b64: str,
     bundle_sha: str,
     split_tag: str | None = None,
+    imb_ratio: int = 20,
+    extra_datasets: list[str] | None = None,
 ) -> Path:
     key = _resolve_exp(exp_key)
     flags, desc = EXP_SPECS[key]
-    common = IN100_COMMON if dataset == "in100" else CUB_COMMON
+    if dataset not in DATASET_COMMON:
+        raise SystemExit(f"unsupported dataset {dataset!r}; choose from {sorted(DATASET_COMMON)}")
+    common = DATASET_COMMON[dataset]
     run_flags = list(common)
     if split_tag:
         run_flags.extend(["--split-tag", split_tag])
+    run_flags.extend(["--imb-ratio", str(imb_ratio)])
     run_flags.extend(["--seed", str(seed)])
     run_flags.extend(flags)
-    slug = f"pt-{key}-{dataset}-s{seed}-{tag}"
+    imb_suffix = f"-i{imb_ratio}" if dataset in ("cifar100", "herbarium19") else ""
+    slug = f"pt-{key}-{dataset}-s{seed}{imb_suffix}-{tag}"
     if not _slug_ok(slug):
         raise SystemExit(
             f"invalid slug {slug!r} (lowercase/digits/dashes, max 50 chars); use a shorter --tag"
         )
     runner = _runner(bundle_b64, slug.replace("-", "_"), run_flags, str(epochs), "10")
     compile(runner, f"{slug}/run_script.py", "exec")
-    kernel = _write_kernel(out_dir, owner, slug, runner, private)
+    kernel = _write_kernel(out_dir, owner, slug, runner, private, extra_datasets)
     print(f"[Exp]         {key} — {desc}")
-    print(f"[Dataset]     {dataset} (epochs={epochs}, seed={seed})")
+    print(f"[Dataset]     {dataset} (epochs={epochs}, seed={seed}, imb={imb_ratio})")
     print(f"[Bundle]      {bundle_sha}")
     print(f"[Destination] {owner}/{slug}")
     return kernel
@@ -511,6 +571,8 @@ def build_exp(args, bundle: bytes) -> Path:
         bundle_b64=base64.b64encode(bundle).decode("ascii"),
         bundle_sha=hashlib.sha256(bundle).hexdigest(),
         split_tag=getattr(args, "split_tag", None),
+        imb_ratio=int(getattr(args, "imb_ratio", 20) or 20),
+        extra_datasets=getattr(args, "extra_dataset", None),
     )
 
 
@@ -550,10 +612,15 @@ def main() -> None:
     parser.add_argument("--exp", default=None, help="Single experiment: " + " | ".join(sorted(EXP_SPECS)))
     parser.add_argument("--seed", type=int, default=0)
     parser.add_argument("--tag", default=None, help="Slug suffix (default: UTC timestamp)")
-    parser.add_argument("--dataset", choices=["in100", "cub"], default="in100")
+    parser.add_argument("--dataset", choices=sorted(DATASET_COMMON), default="in100")
+    parser.add_argument("--imb-ratio", type=int, default=20,
+                        help="Imbalance ratio (CIFAR-100 supports 10/20/50/100)")
+    parser.add_argument("--extra-dataset", action="append", default=None,
+                        help="Extra Kaggle dataset source, e.g. user/herbarium19 (repeatable)")
     parser.add_argument("--split-tag", default=None,
                         help="Split protocol tag, e.g. ssb for the CUB-LT SSB split")
-    parser.add_argument("--epochs", type=int, default=100)
+    parser.add_argument("--epochs", type=int, default=None,
+                        help="Epochs (default: 100 for in100/cub, 200 for cifar100/herbarium19)")
     # --- waves ---
     parser.add_argument("--batch", choices=sorted(BATCHES), default=None,
                         help="Build every kernel of one wave")
@@ -579,8 +646,8 @@ def main() -> None:
     if args.batch:
         owner = detect_kaggle_username(args.owner)
         batch = BATCHES[args.batch]
-        needs_cub = any(dataset == "cub" for _e, dataset, _s, _t in batch["runs"])
-        bundle = _bundle_bytes(include_cub_splits=needs_cub)
+        needs = {dataset for _e, dataset, _s, _t in batch["runs"]}
+        bundle = _bundle_bytes(include_splits_for=needs)
         bundle_b64 = base64.b64encode(bundle).decode("ascii")
         bundle_sha = hashlib.sha256(bundle).hexdigest()
         overrides = batch.get("overrides", {}) or {}
@@ -588,13 +655,14 @@ def main() -> None:
         kernels = []
         print(f"[Batch] {args.batch}: {batch['title']}")
         for exp_key, dataset, seed, tag in batch["runs"]:
-            epochs = overrides.get(tag, {}).get("epochs", 100)
+            epochs = overrides.get(tag, {}).get("epochs", DEFAULT_EPOCHS.get(dataset, 100))
             kernels.append(
                 _build_one(
                     owner=owner, exp_key=exp_key, dataset=dataset, seed=seed,
                     tag=tag, epochs=epochs, out_dir=out_root,
                     private=args.private, bundle_b64=bundle_b64, bundle_sha=bundle_sha,
                     split_tag=getattr(args, "split_tag", None),
+                    imb_ratio=int(args.imb_ratio),
                 )
             )
         should_push = not args.dry_run
@@ -612,7 +680,9 @@ def main() -> None:
     if args.exp:
         owner = detect_kaggle_username(args.owner)
         args.owner = owner
-        bundle = _bundle_bytes(include_cub_splits=(args.dataset == "cub"))
+        if args.epochs is None:
+            args.epochs = DEFAULT_EPOCHS.get(args.dataset, 100)
+        bundle = _bundle_bytes(include_splits_for={args.dataset})
         kernel = build_exp(args, bundle)
         if not args.dry_run:
             print(f"\n[Push] kaggle kernels push -p {kernel}")
@@ -641,7 +711,7 @@ def main() -> None:
         raise SystemExit("--owner is required to build kernels")
 
     # Full matrix spans both datasets, so it needs the CUB splits too.
-    bundle = _bundle_bytes(include_cub_splits=True)
+    bundle = _bundle_bytes(include_splits_for={"in100", "cub"})
     bundle_sha = hashlib.sha256(bundle).hexdigest()
     bundle_b64 = base64.b64encode(bundle).decode("ascii")
     print(f"[Bundle] {len(bundle)} bytes, sha256={bundle_sha}")
