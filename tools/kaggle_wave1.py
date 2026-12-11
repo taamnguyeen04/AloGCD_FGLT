@@ -48,7 +48,6 @@ DATASET_SOURCES = ["nguyntrnminhtm/gcd-data", "minhtmnguyntrn/imagenet100-cmc"]
 # added by the builder, so they must not appear here.
 IN100_COMMON = [
     "--baseline", "bacon",
-    "--dataset-slug", "minhtmnguyntrn/imagenet100-cmc",
     "--dataset-name", "imagenet100",
     "--batch-size", "128",
     "--kmeans-backend", "sklearn_cpu",
@@ -84,8 +83,9 @@ CIFAR100_COMMON = [
     "--dump-features", "final",
 ]
 
-# Herbarium 19 needs the 341-class image folders as a mounted Kaggle dataset;
-# it is not part of gcd-data. Requires --dataset-slug for that dataset.
+# Herbarium 19 is NOT inside gcd-data. parkjohnychae/herbarium-2019 provides the
+# 683-class layout the adapter expects (train/train/<class>/<img>.jpg and
+# small-train/small-train/<class>/<img>.jpg), so it is attached automatically.
 HERBARIUM_COMMON = [
     "--baseline", "bacon",
     "--dataset-name", "herbarium19",
@@ -107,7 +107,11 @@ DATASET_SLUG = {
     "in100": "minhtmnguyntrn/imagenet100-cmc",
     "cub": "nguyntrnminhtm/gcd-data",
     "cifar100": "nguyntrnminhtm/gcd-data",
-    "herbarium19": "nguyntrnminhtm/gcd-data",
+    "herbarium19": "parkjohnychae/herbarium-2019",
+}
+# Extra Kaggle dataset sources a dataset needs on top of DATASET_SOURCES.
+DATASET_EXTRA_SOURCES = {
+    "herbarium19": ["parkjohnychae/herbarium-2019"],
 }
 DATASET_SPLIT_PREFIX = {
     "cub": ("cub200_",),
@@ -509,18 +513,14 @@ def _build_one(
     flags, desc = EXP_SPECS[key]
     if dataset not in DATASET_COMMON:
         raise SystemExit(f"unsupported dataset {dataset!r}; choose from {sorted(DATASET_COMMON)}")
-    # gcd-data holds aircraft, cars, cifar100 and cub only (verified from the
-    # dataset file listing). Herbarium 19 images are not on Kaggle at all: the
-    # herb19 runs lived on the Modal volumes. Without an extra dataset the job
-    # trains zero epochs and dies in resolve_herbarium_image_dir.
-    if dataset == "herbarium19" and not extra_datasets:
-        raise SystemExit(
-            "herbarium19 is not inside nguyntrnminhtm/gcd-data, and no Kaggle dataset "
-            "carries the 683 class folders. Upload them and pass "
-            "--extra-dataset <owner>/<slug>, or run modal_train.py."
-        )
+    sources = list(extra_datasets or [])
+    for slug in DATASET_EXTRA_SOURCES.get(dataset, []):
+        if slug not in sources:
+            sources.append(slug)
+    extra_datasets = sources
     common = DATASET_COMMON[dataset]
     run_flags = list(common)
+    run_flags.extend(["--dataset-slug", DATASET_SLUG[dataset]])
     if split_tag:
         run_flags.extend(["--split-tag", split_tag])
     run_flags.extend(["--imb-ratio", str(imb_ratio)])

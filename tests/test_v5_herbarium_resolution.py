@@ -90,9 +90,10 @@ def test_unrelated_class_dir_folder_is_not_mistaken_for_herbarium():
         _reset()
 
 
-def test_launcher_refuses_herbarium_without_a_dataset_source():
-    """gcd-data has no Herbarium 19, so a plain herbarium push would die at epoch 0."""
+def test_launcher_attaches_the_public_herbarium_dataset():
+    """A plain herbarium push must attach and select parkjohnychae/herbarium-2019."""
     import importlib.util
+    import json
 
     tools = Path(__file__).resolve().parents[1] / "tools"
     spec = importlib.util.spec_from_file_location("v5_wave1_herb", tools / "kaggle_wave1.py")
@@ -100,18 +101,23 @@ def test_launcher_refuses_herbarium_without_a_dataset_source():
     sys.modules[spec.name] = wave1
     spec.loader.exec_module(wave1)
 
-    import pytest
-
-    with pytest.raises(SystemExit, match="not inside nguyntrnminhtm/gcd-data"):
-        wave1._build_one(
+    out = Path(__file__).resolve().parent / "_launcher_case"
+    try:
+        kernel = wave1._build_one(
             owner="someone",
             exp_key="m2",
             dataset="herbarium19",
             seed=0,
             tag="g",
             epochs=200,
-            out_dir=Path(__file__).resolve().parent / "_launcher_case",
+            out_dir=out,
             private=True,
-            bundle_b64="",
-            bundle_sha="",
+            bundle_b64="dGVzdA==",
+            bundle_sha="0" * 64,
         )
+        meta = json.loads((kernel / "kernel-metadata.json").read_text(encoding="utf-8"))
+        assert "parkjohnychae/herbarium-2019" in meta["dataset_sources"]
+        runner = (kernel / "run_script.py").read_text(encoding="utf-8")
+        assert "parkjohnychae/herbarium-2019" in runner
+    finally:
+        shutil.rmtree(out, ignore_errors=True)
