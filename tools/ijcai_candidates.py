@@ -230,10 +230,23 @@ def main() -> None:
     selected = list(CANDIDATES) if args.cand == "all" else [args.cand]
 
     docx = args.docx or _default_docx()
-    if docx is None or not docx.is_file():
+    patches_dir = REPO_ROOT / "v5" / "candidates" / "patches"
+    spec: str | None = None
+    if docx is not None and docx.is_file():
+        spec = docx_text(docx)
+        print(f"[Spec] {len(spec)} chars from {docx.name}")
+    elif patches_dir.is_dir():
+        print(f"[Spec] docx not found; using committed patches in {patches_dir}")
+    else:
         raise SystemExit(
-            "spec .docx not found; pass --docx (or put it at ijcnn/NCD_GCD_candidates.docx)"
+            "spec .docx not found and no committed patches; pass --docx "
+            "(or put it at ijcnn/NCD_GCD_candidates.docx)"
         )
+
+    def patch_text(key: str) -> str:
+        if spec is not None:
+            return section(spec, f"PATCH {key}", f"PATCH {key}")
+        return (patches_dir / f"{key}.diff").read_text(encoding="utf-8")
 
     runner_path = args.runner
     meta_path = None
@@ -249,8 +262,6 @@ def main() -> None:
         raise SystemExit("pass --pull-ref or --runner")
 
     runner = runner_path.read_text(encoding="utf-8")
-    spec = docx_text(docx)
-    print(f"[Spec] {len(spec)} chars from {docx.name}")
 
     bundle = decode_bundle(runner)
     bundle_sha = sha(bundle)
@@ -268,13 +279,18 @@ def main() -> None:
     if old_sha != PROTOTAIL_SHA:
         raise SystemExit(f"prototail.py mismatch: expected {PROTOTAIL_SHA}, got {old_sha}")
 
-    smoke_code = None if args.no_smoke else section(spec, "SMOKE TEST", "SMOKE TEST")
+    smoke_code = None
+    if not args.no_smoke:
+        if spec is not None:
+            smoke_code = section(spec, "SMOKE TEST", "SMOKE TEST")
+        else:
+            print("[Smoke] skipped: no .docx available for the smoke test code")
 
     built = []
     for key, (run_name, expected) in CANDIDATES.items():
         if key not in selected:
             continue
-        diff = section(spec, f"PATCH {key}", f"PATCH {key}")
+        diff = patch_text(key)
         patched = apply_patch(old, diff)
         patched_sha = sha(patched)
         status = "OK" if patched_sha == expected else "MISMATCH"

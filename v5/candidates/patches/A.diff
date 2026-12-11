@@ -1,0 +1,534 @@
+--- a/src/prototail_gcd/methods/prototail.py
++++ b/src/prototail_gcd/methods/prototail.py
+@@ -93,6 +93,8 @@
+             "prototypes",
+             prototypes.view(num_classes, num_slots, feature_dim),
+         )
++        # A row is semantic only after its first evidence-backed write.
++        self.register_buffer("initialized", torch.zeros(num_classes, dtype=torch.bool))
+         self.gate_logits = nn.Parameter(torch.zeros(num_classes, num_slots))
+         nn.init.constant_(self.gate_logits, -1.0)
+         self.register_buffer(
+@@ -172,20 +174,34 @@
+             scores = (similarities * g.unsqueeze(0)).sum(dim=-1)
+             scores = scores / (g.sum(dim=-1).unsqueeze(0) + 1e-6)
+             return scores, similarities, g
+-        # Top-k hard gate selection with a straight-through estimator.
+-        # Soft multiply-then-divide (scores = sum(sim*g) / sum(g)) is invariant
+-        # to a uniform gate rescale, so every slot's gradient was identical and
+-        # gates froze (camera: gate mean 0.562->0.572 over 190 epochs, max
+-        # 0.980 constant). Hard selection makes the CLOSED slots' gradient
+-        # exactly zero and the OPEN slots' gradient the true score gradient,
+-        # which breaks the symmetry and lets capacity targets actually move
+-        # gates. Backward uses the soft gates (straight-through); forward uses
+-        # the binary top-k mask.
+-        hard_mask = self._topk_mask(gates)
+-        effective = hard_mask + (gates - gates.detach())
+-        scores = (similarities * effective.unsqueeze(0)).sum(dim=-1)
+-        scores = scores / (hard_mask.float().sum(dim=-1).unsqueeze(0) + 1e-6)
++        # P0 has no capacity budget: all three slots contribute smoothly.
++        g = gates.to(dtype=similarities.dtype)
++        scores = (similarities * g.unsqueeze(0)).sum(dim=-1)
++        scores = scores / g.sum(dim=-1).unsqueeze(0).clamp_min(1e-6)
++        # Missing local evidence is neutral in fused inference, not random.
++        scores = scores.masked_fill(~self.initialized.unsqueeze(0), 0.0)
+         return scores, similarities, gates
++
++    @torch.no_grad()
++    def update_evidence(self, parts, weights, momentum, source, min_mass=0.5):
++        # weights: [B,C], original GT one-hot or detached teacher responsibility.
++        parts, weights = parts.float(), weights.float()
++        mass = weights.sum(0)
++        active = mass >= min_mass
++        centroids = torch.einsum("bc,bmd->cmd", weights, parts)
++        centroids = F.normalize(centroids / mass.clamp_min(1e-8)[:,None,None], dim=-1)
++        active = active & (centroids.norm(dim=-1).amin(dim=-1) > 0.5)
++        ids = active.nonzero(as_tuple=True)[0]
++        if ids.numel() == 0:
++            return
++        old = self.prototypes[ids].float()
++        new = centroids[ids]
++        mixed = F.normalize(momentum * old + (1.0 - momentum) * new, dim=-1)
++        mixed = torch.where(self.initialized[ids,None,None], mixed, new)
++        self.prototypes[ids] = mixed.to(self.prototypes.dtype)
++        self.initialized[ids] = True
++        for cid in ids.tolist():
++            audit("wrote", source, cid)
+ 
+     def _topk_mask(self, gates: torch.Tensor) -> torch.Tensor:
+         """Per-class top-k mask with k = round(target capacity).
+@@ -388,6 +404,84 @@
+         }
+         return ModelOutput(branches=output.branches, auxiliary=auxiliary)
+ 
++    @staticmethod
++    def _improved_teacher(context, logits, batch_size):
++        # This experiment is R2, so its existing EMA teacher must be present.
++        teacher = context.get("teacher_logits")
++        if not torch.is_tensor(teacher) or teacher.shape != logits.shape:
++            raise RuntimeError("Improved P0 requires R2 EMA logits for every view")
++        if logits.shape[0] != 2 * batch_size:
++            raise RuntimeError("Improved P0 expects exactly two stacked views")
++        return (teacher.detach().float() / 0.1).softmax(-1).reshape(2, batch_size, -1)
++
++    def _improved_local_loss(self, values, labels, labeled, context):
++        scores = values["part_scores"].float()
++        batch_size = labels.numel()
++        epoch = int(context["epoch"])
++        bank = self._components().prototypes
++        active = bank.initialized
++        zero = scores.sum() * 0.0
++        q = self._improved_teacher(context, values["global_logits"], batch_size)
++        ramp = max(0.0, min(1.0, (epoch - 9) / 10.0))
++        sup = unsup = prior = zero
++        # Invalid classes are excluded from local categorical supervision only.
++        # A teacher target on a missing row must not be reassigned to Known.
++        if ramp > 0 and int(active.sum().item()) >= 2:
++            s = scores.reshape(2, batch_size, -1)[..., active] / 0.1
++            logp = F.log_softmax(s, dim=-1)
++            valid_ids = active.nonzero(as_tuple=True)[0]
++            target_match = labels[:,None] == valid_ids[None,:]
++            keep = labeled & target_match.any(-1)
++            if keep.any():
++                sup = -(logp[:,keep] * target_match[keep].float().unsqueeze(0)).sum(-1).mean()
++            # Opposite-view teacher targets. Keep original valid probability mass.
++            # Divide by all unlabeled visits, NOT by accepted mass (no forced Known target).
++            u = ~labeled
++            if u.any():
++                target = q.flip(0)[:,u][...,active]
++                unsup = -(target * logp[:,u]).sum(-1).mean()
++            # Match the local marginal to BaCon's TRAINING estimate, never true novel counts.
++            freq = context.get("estimated_frequencies")
++            if freq is None:
++                raise RuntimeError("Missing native estimated frequencies")
++            f = torch.as_tensor(freq, device=scores.device, dtype=torch.float32).detach()[active]
++            f = f.clamp_min(1e-8); f = f / f.sum()
++            marginal = logp.exp().mean((0,1)).clamp_min(1e-8)
++            prior = (f * (f.log() - marginal.log())).sum()
++        cat = ramp * (0.35 * sup + 0.65 * unsup + 0.1 * prior)
++        return {"part_classification": cat, "local_sup": sup,
++                "local_distill": unsup, "local_prior": prior,
++                "local_ramp": scores.new_tensor(ramp),
++                "valid_novel_rows": active[int(context["num_known_classes"]):].sum().float()}
++
++    @torch.no_grad()
++    def _improved_bank_step(self, values, batch, context, labels, labeled):
++        bank = self._components().prototypes
++        epoch = int(context["epoch"])
++        k = int(context["num_known_classes"])
++        c = bank.num_classes
++        b = labels.numel()
++        # Average same-slot descriptors over the two views before aggregating.
++        parts = F.normalize(values["parts"].detach().float().reshape(2,b,bank.num_slots,-1).mean(0), dim=-1)
++        w = parts.new_zeros((b,c))
++        if labeled.any():
++            assert ((labels[labeled] >= 0) & (labels[labeled] < k)).all()
++            w[labeled] = F.one_hot(labels[labeled], c).float()
++        momentum = 0.95 if epoch < 20 else 0.99
++        bank.update_evidence(parts, w, momentum, source=0)
++        if epoch < 5 or not (~labeled).any():
++            return
++        q = self._improved_teacher(context, values["global_logits"], b)
++        mean_q = q.mean(0)
++        confidence, destination = mean_q.max(-1)
++        accept = (~labeled) & (destination >= k) & (confidence > 0.7)
++        w = F.one_hot(destination, c).float() * (confidence * accept).unsqueeze(-1)
++        # Only Novel rows can receive unlabeled evidence. Continue through final epoch.
++        bank.update_evidence(parts, w, momentum, source=1)
++        route_confidence = confidence * accept
++        audit("bank_route", batch, ~labeled, values["global_logits"][:b],
++              route_confidence, destination, 0.7)
++
+     def compute_losses(
+         self,
+         output: ModelOutput,
+@@ -429,144 +523,9 @@
+         v3_spec = context.get("v3_spec")
+         epoch = int(context["epoch"])
+ 
+-        if v3_spec is not None and v3_spec.use_part_unlabeled_distill:
+-            # Fix 1 (root fix): train part_scores across ALL views with BaCon's exact
+-            # classification objective (0 new hyperparameters):
+-            #   (1 - sup_w) * (DistillLoss(part_scores, part_scores.detach())
+-            #                  + dist_w * distribution_regularizer(part_scores, freq))
+-            #   + sup_w * CE(part_scores_sup / student_temp, labels_sup)
+-            # No global_logits shortcut and no 45%-New head teacher poisoning.
+-            from prototail_gcd.baselines.bacon.losses import distribution_regularizer
+-
+-            view_count = logits.shape[0] // batch_size
+-            student_temp = float(
+-                context.get("baseline_student_temp", self.config.get("temperature", 0.1))
+-            )
+-            sup_weight = float(context.get("baseline_supervised_weight", 0.35))
+-            dist_weight = float(context.get("baseline_distribution_loss_weight", 1.0))
+-            dist_power = float(context.get("baseline_distribution_power", 1.1))
+-
+-            # In E3 (cluster_pseudo_enabled, NO D1), batch.labeled_mask holds original known GT
+-            # plus high-consensus novel clusters; in E2 it equals original_labeled_mask.
+-            sup_mask_1v = (
+-                torch.as_tensor(batch.labeled_mask, device=logits.device).bool()
+-                if v3_spec.cluster_pseudo_enabled
+-                else labeled
+-            )
+-            repeated_sup_mask = sup_mask_1v.repeat(view_count)
+-            if bool(torch.any(repeated_sup_mask)):
+-                part_sup_logits = part_scores[repeated_sup_mask] / student_temp
+-                if bool(
+-                    self.config.get(
+-                        "use_logit_adjust",
+-                        context.get("use_logit_adjust", False),
+-                    )
+-                ):
+-                    adjustment = context.get("logit_adjustment")
+-                    if adjustment is not None:
+-                        part_sup_logits = part_sup_logits - torch.as_tensor(
+-                            adjustment,
+-                            device=logits.device,
+-                            dtype=logits.dtype,
+-                        )
+-                part_sup_ce = F.cross_entropy(
+-                    part_sup_logits,
+-                    labels.repeat(view_count)[repeated_sup_mask],
+-                )
+-            else:
+-                part_sup_ce = part_scores.sum() * 0.0
+-
+-            criterion = context.get("cluster_criterion")
+-            if criterion is not None and view_count >= 2:
+-                part_distill = criterion(
+-                    part_scores,
+-                    part_scores.detach(),
+-                    epoch,
+-                )
+-            else:
+-                part_distill = part_scores.sum() * 0.0
+-
+-            frequencies = context.get("estimated_frequencies")
+-            if frequencies is None:
+-                frequencies = context.get("class_frequencies")
+-            if frequencies is not None:
+-                freq_t = torch.as_tensor(
+-                    frequencies,
+-                    device=part_scores.device,
+-                    dtype=part_scores.dtype,
+-                )
+-                part_dist_reg = distribution_regularizer(
+-                    part_scores,
+-                    freq_t,
+-                    temperature=student_temp,
+-                    power=dist_power,
+-                )
+-            else:
+-                part_dist_reg = part_scores.sum() * 0.0
+-
+-            losses["part_sup_ce"] = part_sup_ce
+-            losses["part_distill"] = part_distill
+-            losses["part_dist_reg"] = part_dist_reg
+-            losses["part_classification"] = (
+-                (1.0 - sup_weight) * (part_distill + dist_weight * part_dist_reg)
+-                + sup_weight * part_sup_ce
+-            )
+-        else:
+-            # CA path 2: the fused CE reaches the classification backbone
+-            # through global_logits. Rebuild those logits from a scaled copy of
+-            # the classification features so the backbone gradient is scaled
+-            # while the classification head's own gradient stays unscaled.
+-            ca_logits = logits
+-            if bool(self.config.get("proto_ca", False)) and self._classification_head is not None:
+-                ce_features = values.get("classification_features")
+-                if torch.is_tensor(ce_features) and ce_features.shape[0] == logits.shape[0]:
+-                    s = float(values.get("proto_scale", self._last_proto_scale))
+-                    ca_logits = self._classification_head(scale_grad(ce_features, s))
+-            if is_simgcd:
+-                view_count = logits.shape[0] // batch_size
+-                fused_logits = (
+-                    ca_logits
+-                    + float(self.config.get("part_weight", 0.5)) * part_scores
+-                )
+-                repeated_mask = labeled.repeat(view_count)
+-                supervised_logits = fused_logits[repeated_mask]
+-                supervised_labels = labels.repeat(view_count)[repeated_mask]
+-            else:
+-                fused_logits = (
+-                    ca_logits[:batch_size]
+-                    + float(self.config.get("part_weight", 0.5))
+-                    * part_scores[:batch_size]
+-                )
+-                supervised_logits = fused_logits[labeled]
+-                supervised_labels = labels[labeled]
+-
+-            if has_labeled:
+-                scaled_fused = supervised_logits / float(
+-                    self.config.get("temperature", 0.1)
+-                )
+-                if bool(
+-                    self.config.get(
+-                        "use_logit_adjust",
+-                        context.get("use_logit_adjust", False),
+-                    )
+-                ):
+-                    adjustment = context.get("logit_adjustment")
+-                    if adjustment is None:
+-                        raise RuntimeError(
+-                            "ProtoTail logit adjustment is enabled but "
+-                            "logit_adjustment is missing"
+-                        )
+-                    scaled_fused = scaled_fused - torch.as_tensor(
+-                        adjustment,
+-                        device=logits.device,
+-                        dtype=logits.dtype,
+-                    )
+-                losses["part_classification"] = F.cross_entropy(
+-                    scaled_fused,
+-                    supervised_labels,
+-                )
+-            else:
+-                losses["part_classification"] = logits.sum() * 0.0
++        if is_simgcd or v3_spec is not None or context.get("schedule_spec") is not None:
++            raise RuntimeError("This patch is only for Wave-1 R2 + P0")
++        losses.update(self._improved_local_loss(values, labels, labeled, context))
+ 
+         gates = values["gates"]
+         use_fixed_gates = bool(v3_spec is not None and v3_spec.fixed_capacity_gates)
+@@ -574,7 +533,7 @@
+         if (not use_fixed_gates) and (is_simgcd or has_labeled):
+             gate_regularization = F.relu(
+                 1.0 - gates.sum(dim=-1)
+-            ).mean() * float(self.config.get("gate_bound_weight", 0.05))
++            ).mean()  # outer weight is already 0.05
+         losses["gate_regularization"] = gate_regularization
+ 
+         capacity_weight = (
+@@ -661,7 +620,7 @@
+             if capacity_weight > 0:
+                 losses["dist_gate"] = capacity_loss
+         else:
+-            losses["fused_ce"] = losses["part_classification"]
++            losses["local_objective"] = losses["part_classification"]
+             losses["gate_max"] = gates.max(dim=-1).values.mean()
+             if capacity_weight > 0:
+                 losses["dist_gate"] = capacity_loss
+@@ -745,198 +704,9 @@
+             else batch.labeled_mask,
+             device=parts.device,
+         ).bool()
+-        # Temporal Assignment Memory updates from epoch 1, BEFORE any bank
+-        # window opens, so assignments are already stable when the first
+-        # update_novel runs at epoch 30. Nothing below this line in the plain
+-        # (non-schedule, non-v3) path may return before the memory is updated.
+-        ta_stable: torch.Tensor | None = None
+-        if self._ta_enabled():
+-            full_logits_ta = values["global_logits"]
+-            if torch.is_tensor(full_logits_ta) and full_logits_ta.shape[0] % batch_size == 0:
+-                num_views_ta = full_logits_ta.shape[0] // batch_size
+-            else:
+-                num_views_ta = 1
+-            is_simgcd_ta = "student" in output.branches
+-            prob_logits = full_logits_ta
+-            if not is_simgcd_ta:
+-                full_parts_ta = values["parts"]
+-                if torch.is_tensor(full_parts_ta):
+-                    prob_logits = full_logits_ta + float(
+-                        self.config.get("part_weight", 0.5)
+-                    ) * self._components().prototypes(full_parts_ta)[0]
+-            probabilities_full = (
+-                prob_logits / float(self.config.get("temperature", 0.1))
+-            ).softmax(dim=-1)
+-            ta_stable = self._update_assignment_memory(
+-                batch,
+-                probabilities_full,
+-                num_views=num_views_ta,
+-                num_classes=full_logits_ta.shape[-1],
+-            )
+-        bank = self._components().prototypes
+-        known_class_count = int(context["num_known_classes"])
+-        v3_spec = context.get("v3_spec")
+-
+-        if v3_spec is not None and v3_spec.continuous_novel_proto_ema:
+-            # Fix 1: continuous prototype EMA (ep 0..end, no ep 60 cutoff).
+-            # Known rows [0..K-1] update strictly from original labeled samples.
+-            # Novel rows [K..C-1] update strictly for pred >= K (NEVER overwrite known rows),
+-            # driven by part_scores softmax (plus consensus novel store in E3).
+-            base_mom = float(self.config.get("prototype_momentum", 0.99))
+-            kn_mom = 0.90 if epoch < 10 else base_mom
+-            if torch.any(labeled):
+-                bank.update_known(parts[labeled], labels[labeled], kn_mom)
+-
+-            unlabeled = ~labeled
+-            if not torch.any(unlabeled):
+-                return
+-            if v3_spec.cluster_pseudo_enabled:
+-                eff_mask = torch.as_tensor(batch.labeled_mask, device=parts.device).bool()
+-                cons_nov = unlabeled & eff_mask & (labels >= known_class_count)
+-                if torch.any(cons_nov):
+-                    conf_ones = torch.ones(
+-                        int(cons_nov.sum().item()),
+-                        device=parts.device,
+-                        dtype=parts.dtype,
+-                    )
+-                    bank.update_novel(
+-                        parts[cons_nov],
+-                        labels[cons_nov],
+-                        conf_ones,
+-                        threshold=0.5,
+-                        momentum=base_mom,
+-                    )
+-                # Remaining unlabeled samples still use part_scores novel-only EMA
+-                rem_unlabeled = unlabeled & (~cons_nov)
+-            else:
+-                rem_unlabeled = unlabeled
+-
+-            if torch.any(rem_unlabeled):
+-                temp = float(
+-                    context.get("baseline_student_temp", self.config.get("temperature", 0.1))
+-                )
+-                part_scores_v0 = values["part_scores"][:batch_size].detach()
+-                probs_p = (part_scores_v0[rem_unlabeled] / temp).softmax(dim=-1)
+-                conf_p, pred_p = probs_p.max(dim=-1)
+-                thr = float(v3_spec.novel_proto_ema_threshold)
+-                nov_sel = (pred_p >= known_class_count) & (conf_p >= thr)
+-                if torch.any(nov_sel):
+-                    bank.update_novel(
+-                        parts[rem_unlabeled][nov_sel],
+-                        pred_p[nov_sel],
+-                        conf_p[nov_sel],
+-                        threshold=thr - 1e-6,
+-                        momentum=base_mom,
+-                    )
+-            return
+-
+-        if schedule_spec is not None:
+-            # Schedule-managed Prototype Known: active from epoch 0 with faster early EMA
+-            kn_mom = (
+-                float(schedule_spec.proto_known_early_momentum)
+-                if epoch < 10
+-                else float(schedule_spec.proto_known_momentum)
+-            )
+-            if torch.any(labeled):
+-                bank.update_known(parts[labeled], labels[labeled], kn_mom)
+-
+-            mode = schedule_spec.proto_novel_mode
+-            if mode == "none":
+-                return
+-            unlabeled = ~labeled
+-            if not torch.any(unlabeled):
+-                return
+-            nv_mom = float(schedule_spec.proto_known_momentum)
+-            if mode == "d2_only":
+-                # Update novel prototype rows strictly from D2-promoted novel samples (no argmax+bank, no ep60 cutoff)
+-                eff_mask = torch.as_tensor(batch.labeled_mask, device=parts.device).bool()
+-                d2_mask = unlabeled & eff_mask & (labels >= known_class_count)
+-                if torch.any(d2_mask):
+-                    conf_ones = torch.ones(int(d2_mask.sum().item()), device=parts.device, dtype=parts.dtype)
+-                    bank.update_novel(
+-                        parts[d2_mask],
+-                        labels[d2_mask],
+-                        conf_ones,
+-                        threshold=0.5,
+-                        momentum=nv_mom,
+-                    )
+-                return
+-            if mode == "joint_ot":
+-                ot_q = context.get("last_ot_q_v0")
+-                if ot_q is not None and ot_q.shape[0] == int(unlabeled.sum().item()):
+-                    conf_q, pred_q = ot_q.max(dim=-1)
+-                    nov_sel = (pred_q >= known_class_count) & (conf_q >= 0.5)
+-                    if torch.any(nov_sel):
+-                        bank.update_novel(
+-                            parts[unlabeled][nov_sel],
+-                            pred_q[nov_sel],
+-                            conf_q[nov_sel],
+-                            threshold=0.49,
+-                            momentum=nv_mom,
+-                        )
+-                return
+-            return
+-
+-        prototype_start = min(
+-            int(self.config.get("prototype_warmup_epochs", 30)),
+-            total_epochs - 1,
+-        )
+-        if epoch < prototype_start:
+-            return
+-        is_simgcd = "student" in output.branches
+-        known_end_epoch = self.config.get("known_prototype_end_epoch")
+-        if known_end_epoch is not None and epoch > int(known_end_epoch):
+-            return
+-        momentum = float(self.config.get("prototype_momentum", 0.99))
+-
+-        if torch.any(labeled):
+-            bank.update_known(parts[labeled], labels[labeled], momentum)
+-
+-        unlabeled = ~labeled
+-        if not torch.any(unlabeled):
+-            return
+-        class_count = logits.shape[-1]
+-        if not 0 <= known_class_count <= class_count:
+-            raise ValueError("Invalid known class count for ProtoTail")
+-        if epoch > int(self.config.get("novel_prototype_end_epoch", 60)):
+-            return
+-        # Full-view logits/parts: values hold every augmented view stacked, and
+-        # Temporal Assignment has to average over views before it updates the
+-        # per-image memory. Without --proto-ta only the first view is used,
+-        # exactly as before.
+-        full_logits = values["global_logits"]
+-        full_parts = values["parts"]
+-        if torch.is_tensor(full_logits) and full_logits.shape[0] % batch_size == 0:
+-            num_views = full_logits.shape[0] // batch_size
+-        else:
+-            num_views = 1
+-        if is_simgcd:
+-            full_prob_logits = full_logits
+-        else:
+-            bank_scores_full = bank(full_parts.detach())[0] if torch.is_tensor(full_parts) else bank(parts)[0]
+-            full_prob_logits = (
+-                full_logits
+-                + float(self.config.get("part_weight", 0.5)) * bank_scores_full
+-            )
+-        probabilities_full = (
+-            full_prob_logits / float(self.config.get("temperature", 0.1))
+-        ).softmax(dim=-1)
+-        if ta_stable is not None:
+-            # Temporal Assignment Memory: only the update_novel call reads the
+-            # stabilized assignment. BaCon losses and the native training
+-            # targets never see it.
+-            confidence, pseudo_labels = ta_stable.max(dim=-1)
+-        else:
+-            confidence, pseudo_labels = probabilities_full[:batch_size].max(dim=-1)
+-        if torch.any(unlabeled):
+-            audit("bank_route", batch, unlabeled, logits, confidence, pseudo_labels, float(self.config.get("pseudo_confidence", 0.7)))
+-            bank.update_novel(
+-                parts[unlabeled],
+-                pseudo_labels[unlabeled],
+-                confidence[unlabeled],
+-                threshold=float(self.config.get("pseudo_confidence", 0.7)),
+-                momentum=momentum,
+-            )
++        if self.config.get("proto_ta") or self.config.get("proto_ca"):
++            raise RuntimeError("Improved P0 must not enable legacy TA/CA")
++        self._improved_bank_step(values, batch, context, labels, labeled)
+ 
+     def _ta_enabled(self) -> bool:
+         return bool(self.config.get("proto_ta", False))
+@@ -1037,7 +807,9 @@
+             global_features, torch.Tensor
+         ):
+             raise TypeError("ProtoTail inference features must be tensors")
+-        part_classes = part_scores.argmax(dim=-1)
++        active = self._components().prototypes.initialized
++        rank_scores = part_scores.masked_fill(~active.unsqueeze(0), -float("inf")) if active.any() else part_scores
++        part_classes = rank_scores.argmax(dim=-1)
+         feature_mode = self.config.get("eval_feature_mode", "original_parts_concat")
+         if feature_mode == "original_parts_concat":
+             # Per-class gate pooling: the whole point of class-conditioned
+@@ -1111,7 +883,9 @@
+         }
+         if isinstance(parts, torch.Tensor) and isinstance(part_scores, torch.Tensor):
+             bank = self._components().prototypes
+-            gates = bank.gates()[part_scores.argmax(dim=-1)]
++            active = bank.initialized
++            rank_scores = part_scores.masked_fill(~active.unsqueeze(0), -float("inf")) if active.any() else part_scores
++            gates = bank.gates()[rank_scores.argmax(dim=-1)]
+             pooled = (parts.float() * gates.float().unsqueeze(-1)).sum(dim=1)
+             pooled = pooled / gates.float().sum(dim=-1, keepdim=True).clamp_min(1e-6)
+             out_feats["part_kmeans"] = F.normalize(pooled, dim=-1)
