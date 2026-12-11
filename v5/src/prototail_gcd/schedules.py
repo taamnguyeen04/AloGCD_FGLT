@@ -587,8 +587,16 @@ class ScheduleAuditor:
         self.orig_labeled = np.zeros(len(self.train_truth), dtype=bool)
         if not self.disabled:
             self.orig_labeled[dist_ds.labeled_indices] = True
-        valid_truth = self.train_truth[self.train_truth >= 0]
-        self.train_counts = np.bincount(valid_truth, minlength=self.n_classes)
+        # Prefer the split's own class counts. Deriving them from the raw train
+        # truth is wrong when the adapter's dataset spans more images than the
+        # protocol keeps (CUB: 5994 train images, 1915 in the LT split), which
+        # made every class look equally frequent and collapsed Many/Med/Few.
+        bundle_counts = getattr(dataset, "class_counts", None)
+        if bundle_counts is not None and len(bundle_counts) >= self.n_classes:
+            self.train_counts = np.asarray(bundle_counts, dtype=np.int64).copy()
+        else:
+            valid_truth = self.train_truth[self.train_truth >= 0]
+            self.train_counts = np.bincount(valid_truth, minlength=self.n_classes)
         self.buckets = _shot_buckets(self.train_counts, self.n_known)
         self.init_prototypes = (
             model.prototail.prototypes.prototypes.detach().float().cpu().clone()

@@ -88,10 +88,11 @@ def test_unknown_layout_raises_attribute_error():
 
 
 class _Dataset:
-    def __init__(self, dist, n_classes=200, n_known=100):
+    def __init__(self, dist, n_classes=200, n_known=100, class_counts=None):
         self.evaluation_loaders = {"distribution": _Loader(dist), "test": _Loader(dist)}
         self.num_classes = n_classes
         self.known_class_ids = tuple(range(n_known))
+        self.class_counts = class_counts
 
 
 class _Loader:
@@ -123,3 +124,31 @@ def test_schedule_auditor_accepts_cub_truth():
     import shutil
 
     shutil.rmtree(Path(__file__).resolve().parent / "_audit_tmp", ignore_errors=True)
+
+
+def test_auditor_prefers_split_class_counts():
+    """A dataset spanning more images than the split must not flatten buckets."""
+    import importlib
+
+    schedules = importlib.import_module("prototail_gcd.schedules")
+    dist = _CubDist([1, 2, 3, 200], {0: 0, 1: 1, 2: 2, 199: 199})
+    # Split counts are long-tailed; raw truth above is uniform.
+    counts = tuple(max(1, 30 - (i % 30)) for i in range(200))
+    dataset = _Dataset(dist, class_counts=counts)
+    auditor = schedules.ScheduleAuditor(
+        output_dir=Path(__file__).resolve().parent / "_audit_tmp2",
+        experiment_name="cub_counts",
+        schedule_name="test",
+        dataset=dataset,
+        model=_Model(),
+        n_known=100,
+        n_classes=200,
+    )
+    assert auditor.train_counts.tolist() == list(counts)
+    total = sum(
+        len(auditor.buckets[k]) for k in ("k_many", "k_med", "k_few", "u_many", "u_med", "u_few")
+    )
+    assert total == 200, (total, auditor.buckets)
+    import shutil
+
+    shutil.rmtree(Path(__file__).resolve().parent / "_audit_tmp2", ignore_errors=True)
