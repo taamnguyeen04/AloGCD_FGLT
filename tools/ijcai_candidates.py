@@ -45,6 +45,7 @@ import xml.etree.ElementTree as ET
 
 W = "{http://schemas.openxmlformats.org/wordprocessingml/2006/main}"
 REL = "src/prototail_gcd/methods/prototail.py"
+REPO_ROOT = Path(__file__).resolve().parents[1]
 
 BUNDLE_SHA = "f95073aa31a4dd64701dd1a315c4c0a096c3df968e125290cb1075554155b5ac"
 PROTOTAIL_SHA = "6c7ce8abf12373185e2c5c193190034f5f8be1faaa145b9b5519e8d2733b91ba"
@@ -176,19 +177,39 @@ def run_smoke(unpacked_src: Path, smoke_code: str) -> tuple[bool, str]:
         return ok, detail[-1500:]
 
 
+def _default_docx() -> Path | None:
+    """Locate the spec .docx without making the caller pass it every time."""
+    for candidate in (
+        REPO_ROOT / "ijcnn" / "NCD_GCD_candidates.docx",
+        Path.home() / "Downloads" / "NCD_GCD (1).docx",
+    ):
+        if candidate.is_file():
+            return candidate
+    return None
+
+
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--docx", type=Path, required=True)
-    parser.add_argument("--pull-ref", default=None, help="Kaggle kernel ref to pull, e.g. user/slug")
+    parser.add_argument("--docx", type=Path, default=None, help="Spec .docx (default: auto-detect)")
+    parser.add_argument(
+        "--pull-ref",
+        default="nguyeentaam/pt-r2-p0-in100-s0-doca2",
+        help="Kaggle kernel ref to pull as the source snapshot",
+    )
     parser.add_argument("--runner", type=Path, default=None, help="Already-pulled run_script.py")
     parser.add_argument("--out", type=Path, default=Path("build/candidates"))
-    parser.add_argument("--owner", default=None, help="Kaggle account for the new kernels")
+    parser.add_argument("--cand", choices=["A", "B", "C", "all"], default="all",
+                        help="Which candidate to build/push (default: all)")
+    parser.add_argument("--owner", default=None, help="Kaggle account for the new kernel(s)")
     parser.add_argument(
         "--owners",
         default=None,
         help="Per-candidate accounts, e.g. A:acct1,B:acct2,C:acct3 (overrides --owner)",
     )
-    parser.add_argument("--push", action="store_true")
+    parser.add_argument("--push", action="store_true",
+                        help="Deprecated: pushing is the default; kept for compatibility")
+    parser.add_argument("--dry-run", action="store_true",
+                        help="Build and verify only, do not push")
     parser.add_argument("--no-smoke", action="store_true", help="Skip the synthetic smoke test")
     args = parser.parse_args()
 
@@ -206,9 +227,17 @@ def main() -> None:
                 raise SystemExit(f"--owners has an unknown candidate {key!r} (use A, B, C)")
             per_owner[key] = account.strip().lower()
 
+    selected = list(CANDIDATES) if args.cand == "all" else [args.cand]
+
+    docx = args.docx or _default_docx()
+    if docx is None or not docx.is_file():
+        raise SystemExit(
+            "spec .docx not found; pass --docx (or put it at ijcnn/NCD_GCD_candidates.docx)"
+        )
+
     runner_path = args.runner
     meta_path = None
-    if args.pull_ref:
+    if runner_path is None:
         if not source_dir.exists():
             print(f"[Pull] kaggle kernels pull {args.pull_ref} -p {source_dir} -m")
             subprocess.run(
@@ -220,8 +249,8 @@ def main() -> None:
         raise SystemExit("pass --pull-ref or --runner")
 
     runner = runner_path.read_text(encoding="utf-8")
-    spec = docx_text(args.docx)
-    print(f"[Spec] {len(spec)} chars from {args.docx.name}")
+    spec = docx_text(docx)
+    print(f"[Spec] {len(spec)} chars from {docx.name}")
 
     bundle = decode_bundle(runner)
     bundle_sha = sha(bundle)
@@ -243,6 +272,8 @@ def main() -> None:
 
     built = []
     for key, (run_name, expected) in CANDIDATES.items():
+        if key not in selected:
+            continue
         diff = section(spec, f"PATCH {key}", f"PATCH {key}")
         patched = apply_patch(old, diff)
         patched_sha = sha(patched)
@@ -294,14 +325,20 @@ def main() -> None:
         built.append(kernel_dir)
         print(f"[Built] {kernel_dir}  bundle sha256={sha(new_bundle)}")
 
-    print(f"\n{len(built)} candidate kernels under {args.out}")
-    if args.push:
-        for kernel_dir in built:
-            print(f"[Push] {kernel_dir.name}")
-            subprocess.run(["kaggle", "kernels", "push", "-p", str(kernel_dir)], check=True)
-    else:
+    print(f"\n{len(built)} candidate kernel(s) under {args.out}")
+    if args.dry_run:
         for kernel_dir in built:
             print(f"  kaggle kernels push -p {kernel_dir}")
+        return
+    failed = []
+    for kernel_dir in built:
+        print(f"[Push] {kernel_dir.name}")
+        proc = subprocess.run(["kaggle", "kernels", "push", "-p", str(kernel_dir)])
+        if proc.returncode != 0:
+            failed.append(kernel_dir.name)
+    if failed:
+        raise SystemExit(f"push failed for: {', '.join(failed)}")
+    print("All pushed.")
 
 
 if __name__ == "__main__":

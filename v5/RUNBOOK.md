@@ -125,11 +125,18 @@ That document is a separate task: three independent patches (A/B/C) on **one**
 source snapshot, hard-coded hashes, not part of the wave-1 matrix.
 
 ```bash
-python tools/ijcai_candidates.py \
-    --docx "C:/Users/tam/Downloads/NCD_GCD (1).docx" \
-    --pull-ref nguyeentaam/pt-r2-p0-in100-s0-doca2 \
-    --out build/candidates
+# one candidate per account (pulls the source kernel on the first run)
+python tools/ijcai_candidates.py --cand A --owner <acct1>
+python tools/ijcai_candidates.py --cand B --owner <acct2>
+python tools/ijcai_candidates.py --cand C --owner <acct3>
+
+# or all three on one account
+python tools/ijcai_candidates.py --owner <acct>
 ```
+
+Pushing is the default; add `--dry-run` to only build and verify. The spec
+.docx is auto-detected from `ijcnn/NCD_GCD_candidates.docx` or
+`~/Downloads/NCD_GCD (1).docx`; override with `--docx`.
 
 The tool pulls the source kernel, checks `BUNDLE_B64` sha256 equals
 `f95073aa…` and `prototail.py` equals `6c7ce8ab…`, applies exactly one patch
