@@ -509,6 +509,16 @@ def _build_one(
     flags, desc = EXP_SPECS[key]
     if dataset not in DATASET_COMMON:
         raise SystemExit(f"unsupported dataset {dataset!r}; choose from {sorted(DATASET_COMMON)}")
+    # gcd-data holds aircraft, cars, cifar100 and cub only (verified from the
+    # dataset file listing). Herbarium 19 images are not on Kaggle at all: the
+    # herb19 runs lived on the Modal volumes. Without an extra dataset the job
+    # trains zero epochs and dies in resolve_herbarium_image_dir.
+    if dataset == "herbarium19" and not extra_datasets:
+        raise SystemExit(
+            "herbarium19 is not inside nguyntrnminhtm/gcd-data, and no Kaggle dataset "
+            "carries the 683 class folders. Upload them and pass "
+            "--extra-dataset <owner>/<slug>, or run modal_train.py."
+        )
     common = DATASET_COMMON[dataset]
     run_flags = list(common)
     if split_tag:

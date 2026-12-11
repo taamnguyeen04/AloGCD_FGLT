@@ -88,3 +88,30 @@ def test_unrelated_class_dir_folder_is_not_mistaken_for_herbarium():
         assert Path(data_root).name != "something_else", data_root
     finally:
         _reset()
+
+
+def test_launcher_refuses_herbarium_without_a_dataset_source():
+    """gcd-data has no Herbarium 19, so a plain herbarium push would die at epoch 0."""
+    import importlib.util
+
+    tools = Path(__file__).resolve().parents[1] / "tools"
+    spec = importlib.util.spec_from_file_location("v5_wave1_herb", tools / "kaggle_wave1.py")
+    wave1 = importlib.util.module_from_spec(spec)
+    sys.modules[spec.name] = wave1
+    spec.loader.exec_module(wave1)
+
+    import pytest
+
+    with pytest.raises(SystemExit, match="not inside nguyntrnminhtm/gcd-data"):
+        wave1._build_one(
+            owner="someone",
+            exp_key="m2",
+            dataset="herbarium19",
+            seed=0,
+            tag="g",
+            epochs=200,
+            out_dir=Path(__file__).resolve().parent / "_launcher_case",
+            private=True,
+            bundle_b64="",
+            bundle_sha="",
+        )
