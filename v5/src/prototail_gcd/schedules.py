@@ -573,10 +573,22 @@ class ScheduleAuditor:
         self.start_wall = time.monotonic()
 
         dist_ds = dataset.evaluation_loaders["distribution"].dataset
-        self.train_truth = np.asarray(dist_ds.base_dataset.targets_arr, dtype=np.int64).copy()
+        try:
+            from prototail_gcd.dataset_truth import training_truth
+
+            self.train_truth = training_truth(dist_ds)
+            self.disabled = False
+        except AttributeError as exc:
+            # Datasets whose adapter exposes no truth array (some wrappers)
+            # still train; only the retrospective audit is unavailable.
+            print(f"[schedule auditor] disabled: {exc}", flush=True)
+            self.train_truth = np.zeros(0, dtype=np.int64)
+            self.disabled = True
         self.orig_labeled = np.zeros(len(self.train_truth), dtype=bool)
-        self.orig_labeled[dist_ds.labeled_indices] = True
-        self.train_counts = np.bincount(self.train_truth, minlength=self.n_classes)
+        if not self.disabled:
+            self.orig_labeled[dist_ds.labeled_indices] = True
+        valid_truth = self.train_truth[self.train_truth >= 0]
+        self.train_counts = np.bincount(valid_truth, minlength=self.n_classes)
         self.buckets = _shot_buckets(self.train_counts, self.n_known)
         self.init_prototypes = (
             model.prototail.prototypes.prototypes.detach().float().cpu().clone()
@@ -595,11 +607,15 @@ class ScheduleAuditor:
         self._inline_buf: list[dict[str, Any]] = []
 
     def _emit(self, kind: str, epoch_display: int, payload: dict[str, Any]) -> None:
+        if getattr(self, "disabled", False):
+            return
         rec = {"kind": kind, "epoch": epoch_display, "schedule": self.schedule_name, **payload}
         with self.audit_path.open("a", encoding="utf-8") as fp:
             fp.write(json.dumps(rec, sort_keys=True) + "\n")
 
     def log_selector(self, epoch_display: int, sel_event: dict[str, Any], promotion_store: Any) -> None:
+        if getattr(self, "disabled", False):
+            return
         state = promotion_store.export_state()
         new_pairs = [(int(sid), int(cls)) for sid, cls in state.items() if int(sid) not in self.prev_promo]
         for sid, cls in new_pairs:
@@ -695,7 +711,7 @@ class ScheduleAuditor:
         })
 
     def flush_inline_epoch(self, epoch_display: int, ot_assigner: JointOTAssigner | None = None) -> None:
-        if not self._inline_buf:
+        if getattr(self, "disabled", False) or not self._inline_buf:
             return
         n = sum(x["n"] for x in self._inline_buf)
         val = sum(x["valid"] for x in self._inline_buf)
@@ -747,6 +763,8 @@ class ScheduleAuditor:
         unl_preds: np.ndarray | None,
         leak_stats: dict[str, Any] | None,
     ) -> None:
+        if getattr(self, "disabled", False):
+            return
         self.test_history.append({"epoch": epoch_display, **test_metrics})
         self.unl_history.append({"epoch": epoch_display, **unl_metrics})
         ari_churn = None
@@ -798,6 +816,8 @@ class ScheduleAuditor:
 
     @torch.no_grad()
     def log_bank(self, epoch_display: int, model: Any) -> None:
+        if getattr(self, "disabled", False):
+            return
         if not hasattr(model, "prototail") or self.init_prototypes is None:
             return
         bank = model.prototail.prototypes
@@ -847,6 +867,8 @@ class ScheduleAuditor:
         )
 
     def build_summary_extra(self) -> dict[str, Any]:
+        if getattr(self, "disabled", False):
+            return {"schedule": self.schedule_name, "audit": "disabled"}
         ep50 = [r for r in self.test_history if r["epoch"] >= 50]
         mean_50 = {}
         if ep50:

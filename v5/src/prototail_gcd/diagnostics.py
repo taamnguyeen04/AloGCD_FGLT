@@ -116,8 +116,15 @@ class Observer:
         self.optimizers = optimizers
         self.start_time = time.monotonic()
         dist = dataset.evaluation_loaders['distribution'].dataset
-        train = dist.base_dataset
-        test = dataset.evaluation_loaders['test'].dataset.base_dataset
+        train = getattr(dist, 'base_dataset', None)
+        test = getattr(dataset.evaluation_loaders['test'].dataset, 'base_dataset', None)
+        # These diagnostics were written for the ImageNet wrapper, which exposes
+        # base_dataset.targets_arr/img_paths. Other adapters (CUB) do not, and a
+        # missing audit must not stop training.
+        if train is None or test is None or not hasattr(train, 'targets_arr') or not hasattr(train, 'img_paths'):
+            print('[diagnostics] skipped: dataset does not expose targets_arr/img_paths', flush=True)
+            self.active = False
+            return
         self.truth = train.targets_arr.copy()
         self.labeled = np.zeros(len(self.truth), dtype=bool)
         self.labeled[dist.labeled_indices] = True
