@@ -289,11 +289,22 @@ def _prepare_gcd_dataset(
             for sdir in search_dirs:
                 if not sdir.is_dir():
                     continue
+                found = False
                 for match in sdir.rglob(pattern):
                     if match.is_dir():
                         splits_root = str(match.parent)
+                        found = True
                         break
-                if splits_root != str(repo_root / "data_uq_idxs"):
+                if not found:
+                    # Some dataset layouts rename the directory or nest it
+                    # differently; the split is identified by its files, so
+                    # locate l_k_uq_idxs.pt under a parent named `pattern`.
+                    for pt in sdir.rglob("l_k_uq_idxs.pt"):
+                        if pt.parent.name == pattern:
+                            splits_root = str(pt.parent.parent)
+                            found = True
+                            break
+                if found:
                     break
 
     return data_root, splits_root

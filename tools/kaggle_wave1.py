@@ -110,6 +110,12 @@ IN100_EXTRA_SEEDS = [
 ]
 
 BUNDLE_FILES = ("kaggle_train.py", "configs", "splits", "src")
+# CUB family splits are ~30 KB each and are NOT in the Kaggle gcd-data image,
+# so a CUB kernel must carry them or train.py dies on a missing
+# cub200_k100_imb{IR}/l_k_uq_idxs.pt. They live at <repo>/data_uq_idxs; only
+# cub200_* is bundled (the whole dir is 5 MB of unrelated datasets).
+SPLIT_SOURCE_ROOT = REPO / "data_uq_idxs"
+BUNDLE_SPLIT_PREFIXES = ("cub200_",)
 
 
 def _add_to_archive(archive: zipfile.ZipFile, path: Path, rel: str) -> None:
@@ -125,7 +131,7 @@ def _add_to_archive(archive: zipfile.ZipFile, path: Path, rel: str) -> None:
     archive.writestr(info, path.read_bytes())
 
 
-def _bundle_bytes() -> bytes:
+def _bundle_bytes(include_cub_splits: bool = False) -> bytes:
     buffer = io.BytesIO()
     with zipfile.ZipFile(buffer, "w", zipfile.ZIP_DEFLATED) as archive:
         for name in BUNDLE_FILES:
@@ -140,6 +146,20 @@ def _bundle_bytes() -> bytes:
                     _add_to_archive(
                         archive, child, child.relative_to(V5).as_posix()
                     )
+        if include_cub_splits:
+            if not SPLIT_SOURCE_ROOT.is_dir():
+                raise SystemExit(
+                    f"CUB kernels need {SPLIT_SOURCE_ROOT} (cub200_* split dirs) but it is missing"
+                )
+            for child in sorted(SPLIT_SOURCE_ROOT.rglob("*")):
+                rel = child.relative_to(REPO)
+                if (
+                    child.is_file()
+                    and len(rel.parts) >= 3
+                    and rel.parts[0] == "data_uq_idxs"
+                    and rel.parts[1].startswith(BUNDLE_SPLIT_PREFIXES)
+                ):
+                    _add_to_archive(archive, child, rel.as_posix())
     return buffer.getvalue()
 
 
@@ -559,7 +579,8 @@ def main() -> None:
     if args.batch:
         owner = detect_kaggle_username(args.owner)
         batch = BATCHES[args.batch]
-        bundle = _bundle_bytes()
+        needs_cub = any(dataset == "cub" for _e, dataset, _s, _t in batch["runs"])
+        bundle = _bundle_bytes(include_cub_splits=needs_cub)
         bundle_b64 = base64.b64encode(bundle).decode("ascii")
         bundle_sha = hashlib.sha256(bundle).hexdigest()
         overrides = batch.get("overrides", {}) or {}
@@ -591,7 +612,7 @@ def main() -> None:
     if args.exp:
         owner = detect_kaggle_username(args.owner)
         args.owner = owner
-        bundle = _bundle_bytes()
+        bundle = _bundle_bytes(include_cub_splits=(args.dataset == "cub"))
         kernel = build_exp(args, bundle)
         if not args.dry_run:
             print(f"\n[Push] kaggle kernels push -p {kernel}")
@@ -619,7 +640,8 @@ def main() -> None:
     if not args.owner:
         raise SystemExit("--owner is required to build kernels")
 
-    bundle = _bundle_bytes()
+    # Full matrix spans both datasets, so it needs the CUB splits too.
+    bundle = _bundle_bytes(include_cub_splits=True)
     bundle_sha = hashlib.sha256(bundle).hexdigest()
     bundle_b64 = base64.b64encode(bundle).decode("ascii")
     print(f"[Bundle] {len(bundle)} bytes, sha256={bundle_sha}")
