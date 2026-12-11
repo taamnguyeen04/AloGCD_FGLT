@@ -88,6 +88,9 @@ def _extract_archive_if_needed(archive_path: Path, target_dir: Path) -> Path:
     return target_dir
 
 
+HERB_MIN_CLASS_DIRS = 341
+
+
 def _prepare_gcd_dataset(
     dataset_slug: str = "nguyntrnminhtm/gcd-data",
     repo_root: Path = Path("."),
@@ -195,6 +198,43 @@ def _prepare_gcd_dataset(
                         break
                 if found_dir:
                     break
+
+    # 4a. Herbarium 19 ships inside gcd-data, but its folder is not always named
+    # one of cand_names (the legacy BaCon launcher located it purely by
+    # structure: a directory holding 683 class subdirs). Mirror that fallback.
+    if found_dir is None and norm in ("herbarium", "herbarium19", "herb19"):
+        for sdir in search_dirs:
+            if not sdir.is_dir():
+                continue
+            best = None
+            try:
+                candidates = sorted(sdir.rglob("*"))
+            except Exception:
+                continue
+            for child in candidates:
+                if not child.is_dir():
+                    continue
+                try:
+                    class_dirs = sum(1 for c in child.iterdir() if c.is_dir())
+                except Exception:
+                    continue
+                if class_dirs < HERB_MIN_CLASS_DIRS:
+                    continue
+                try:
+                    rel = child.relative_to(sdir)
+                except ValueError:
+                    continue
+                under_herb = any("herb" in part.lower() for part in rel.parts[:-1])
+                if (
+                    under_herb
+                    or child.name.lower().startswith("herb")
+                    or (child / "small-train").is_dir()
+                ):
+                    best = child
+                    break
+            if best is not None:
+                found_dir = best
+                break
 
     # 4b. Auto-unify ImageNet-100 parts (e.g. train_part01..05, val_part01..05)
     if norm in ("imagenet100", "imagenet-100", "imagenet"):
