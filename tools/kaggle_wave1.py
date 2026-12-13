@@ -409,6 +409,35 @@ BATCHES: dict[str, dict[str, object]] = {
         ],
         "gate": "Internally comparable only; tag results legacy until the SSB split exists.",
     },
+    # ------------------------------------------------------------------
+    # v6 (13/12): every v5 run of hw/m1/m2 + --proto had the plugin
+    # DISABLED. These are the first valid Prototype runs on M1/M2, paired
+    # with their host so the difference is not batch-order noise.
+    # ------------------------------------------------------------------
+    "6-v6-decide": {
+        "title": "v6 Decide - ImageNet-100-LT seed 0: does P0 help a stable host, and does it harm the backbone?",
+        "runs": [
+            ("m2-pr", "in100", 0, "v6"),
+            ("m2-p0-pr", "in100", 0, "v6"),
+            ("m2-p0-ro-pr", "in100", 0, "v6"),
+            ("m1-pr", "in100", 0, "v6"),
+            ("m1-p0-pr", "in100", 0, "v6"),
+        ],
+        "gate": (
+            "Window means (ep50-100, KM-5). m2-p0-pr vs m2-pr: Concat All, Global All, "
+            "K-Few, U-Few. m2-p0-ro-pr Global vs m2-pr Global says whether harm is via gradient."
+        ),
+    },
+    "7-v6-seeds": {
+        "title": "v6 Seeds - only if 6-v6-decide shows a variant >= host + 0.5 pp",
+        "runs": [
+            ("m2-pr", "in100", 1, "v6"),
+            ("m2-p0-pr", "in100", 1, "v6"),
+            ("m2-pr", "in100", 2, "v6"),
+            ("m2-p0-pr", "in100", 2, "v6"),
+        ],
+        "gate": "Replace m2-p0-pr by the winning variant (e.g. m2-p0-ro-pr) before launching.",
+    },
 }
 
 # `r1-p0-ta` is spelled out rather than aliased because the docx C row uses it.
@@ -462,6 +491,33 @@ EXP_SPECS: dict[str, tuple[list[str], str]] = {
         "R1 + P0 + tail-aware capacity (L_cap on)",
     ),
     "ep0": (["--eval-only-ep0"], "Epoch-0 frozen reference (no training)"),
+    # --- v6: paired-RNG runs (host and plugin draw the same batches) ---
+    "m1-pr": (["--recipe", "m1", "--paired-rng"], "v6 host: M1, paired RNG"),
+    "m1-p0-pr": (
+        ["--recipe", "m1", "--proto", "p0", "--paired-rng"],
+        "v6: M1 + P0 (activation fixed), paired RNG",
+    ),
+    "m1-p0-ro-pr": (
+        ["--recipe", "m1", "--proto", "p0", "--proto-read-only", "--paired-rng"],
+        "v6 diagnostic: M1 + P0 read-only (no plugin gradient into backbone/head)",
+    ),
+    "m2-pr": (["--recipe", "m2", "--paired-rng"], "v6 host: M2, paired RNG"),
+    "m2-p0-pr": (
+        ["--recipe", "m2", "--proto", "p0", "--paired-rng"],
+        "v6: M2 + P0 (activation fixed), paired RNG",
+    ),
+    "m2-p0-ro-pr": (
+        ["--recipe", "m2", "--proto", "p0", "--proto-read-only", "--paired-rng"],
+        "v6 diagnostic: M2 + P0 read-only (no plugin gradient into backbone/head)",
+    ),
+    "m2-p0-tail-pr": (
+        ["--recipe", "m2", "--proto", "p0", "--proto-tail", "--paired-rng"],
+        "v6: M2 + P0 + tail-aware capacity, paired RNG",
+    ),
+    "m2-p0-ro-tail-pr": (
+        ["--recipe", "m2", "--proto", "p0", "--proto-read-only", "--proto-tail", "--paired-rng"],
+        "v6: M2 + P0 read-only + tail-aware capacity, paired RNG",
+    ),
 }
 
 EXP_ALIASES = {

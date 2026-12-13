@@ -563,6 +563,34 @@ def apply_recipe(arguments: argparse.Namespace) -> dict[str, Any]:
     raise ValueError(f"Unknown recipe {recipe!r}")
 
 
+def resolve_method_activation(
+    *,
+    v4_active: bool,
+    v3_spec: Any,
+    proto_on: bool,
+    use_parts: bool,
+    enable_prototail_flag: bool,
+    yaml_enabled: Any,
+) -> tuple[bool, Any]:
+    """Return (use_parts, method.enabled) for one run.
+
+    v6 fix: with a v4 recipe (hw / m1 / m2) and ``--proto p0`` the old code
+    left ``method.enabled`` at the YAML default (false), so the banner said
+    ``proto=p0`` while ``ProtoTail Parts: DISABLED``. A v4 recipe now attaches
+    the plugin exactly when ``--proto p0`` asks for it.
+    """
+    if v4_active:
+        if proto_on:
+            return True, True
+        return False, False
+    if v3_spec is not None:
+        flag = bool(v3_spec.enable_prototail)
+        return flag, flag
+    if enable_prototail_flag or use_parts:
+        return use_parts, True
+    return use_parts, yaml_enabled
+
+
 def main(allowed_baseline: str | None = None) -> None:
     parser = argparse.ArgumentParser()
     parser.add_argument("--config", type=Path, required=True)
@@ -758,6 +786,25 @@ def main(allowed_baseline: str | None = None) -> None:
     parser.add_argument("--proto-ca-ramp", type=int, default=3, help="CA: linear ramp epochs (default: 3)")
     parser.add_argument("--proto-ca-scale", type=float, default=0.2, help="CA: steady-state gradient scale (default: 0.2)")
     parser.add_argument(
+        "--proto-read-only",
+        action="store_true",
+        default=False,
+        help=(
+            "Diagnostic: the Prototype branch trains on detached patch tokens and "
+            "detached global logits, so no plugin gradient reaches the backbone "
+            "or the classification head (requires --proto p0)"
+        ),
+    )
+    parser.add_argument(
+        "--paired-rng",
+        action="store_true",
+        default=False,
+        help=(
+            "Restore the RNG after attaching the plugin and reseed at the start "
+            "of every epoch, so a host run and a plugin run draw the same batches"
+        ),
+    )
+    parser.add_argument(
         "--eval-du-km5-from",
         type=int,
         default=None,
@@ -852,24 +899,34 @@ def main(allowed_baseline: str | None = None) -> None:
     method_config = config.get("method", {})
     if not isinstance(method_config, dict):
         raise ValueError("method configuration must be a mapping")
-    if v4_spec is not None:
+    if v4_spec is not None or v3_spec is not None:
         # --v4-mode only controls the BaCon recipe (LP-FT, ep0 distillation, BIA).
         # The Prototype plugin is orthogonal and can be layered on top.
-        if not proto_on:
-            use_parts = False
-            method_config["enabled"] = False
         enable_pseudo = False
         enable_novel = False
-    elif v3_spec is not None:
-        use_parts = bool(v3_spec.enable_prototail)
-        method_config["enabled"] = bool(v3_spec.enable_prototail)
-        enable_pseudo = False
-        enable_novel = False
-    elif arguments.enable_prototail or use_parts:
-        method_config["enabled"] = True
+    use_parts, method_config["enabled"] = resolve_method_activation(
+        v4_active=v4_spec is not None,
+        v3_spec=v3_spec,
+        proto_on=proto_on,
+        use_parts=use_parts,
+        enable_prototail_flag=bool(arguments.enable_prototail),
+        yaml_enabled=method_config.get("enabled", False),
+    )
     method_enabled = method_config.get("enabled", False)
     if not isinstance(method_enabled, bool):
         raise ValueError("method.enabled must be a YAML boolean")
+    if proto_on and method_enabled is not True:
+        # Never again run a "P0" job whose plugin is silently not attached.
+        raise RuntimeError(
+            "--proto p0 was requested but the ProtoTail module would not be "
+            "attached (method.enabled is false). Refusing to run."
+        )
+    proto_read_only = bool(getattr(arguments, "proto_read_only", False))
+    paired_rng = bool(getattr(arguments, "paired_rng", False))
+    if proto_read_only and not proto_on:
+        raise ValueError("--proto-read-only requires --proto p0")
+    if proto_read_only and bool(getattr(arguments, "proto_ca", False)):
+        raise ValueError("--proto-read-only and --proto-ca cannot be combined")
     method_settings = method_config.get("config", {})
     if not isinstance(method_settings, dict):
         raise ValueError("method.config must be a mapping")
@@ -906,6 +963,8 @@ def main(allowed_baseline: str | None = None) -> None:
         method_settings["proto_ca_warmup"] = int(arguments.proto_ca_warmup)
         method_settings["proto_ca_ramp"] = int(arguments.proto_ca_ramp)
         method_settings["proto_ca_scale"] = float(arguments.proto_ca_scale)
+    if proto_read_only:
+        method_settings["proto_read_only"] = True
     if v3_spec is not None:
         method_settings["fixed_capacity_gates"] = bool(v3_spec.fixed_capacity_gates)
         method_settings["detach_part_backbone"] = bool(getattr(arguments, "detach_part_backbone", False))
@@ -1031,6 +1090,12 @@ def main(allowed_baseline: str | None = None) -> None:
                 f"Baseline {baseline_name!r} lacks ProtoTail capabilities: "
                 f"{missing}"
             )
+        if paired_rng:
+            # Plugin parameter init (orthogonal queries/bank) draws from the
+            # global RNG; restore it so the run samples like its host.
+            _rng_cpu = torch.get_rng_state()
+            _rng_cuda = torch.cuda.get_rng_state_all() if torch.cuda.is_available() else None
+            _rng_np = np.random.get_state()
         method = ProtoTailPlugin()
         method.attach(
             model,
@@ -1038,6 +1103,12 @@ def main(allowed_baseline: str | None = None) -> None:
             dataset.num_classes,
             backbone_spec(str(config["model"]["backbone"]))["feature_dim"],
         )
+        if paired_rng:
+            torch.set_rng_state(_rng_cpu)
+            if _rng_cuda is not None:
+                torch.cuda.set_rng_state_all(_rng_cuda)
+            np.random.set_state(_rng_np)
+            print("[PAIRED RNG] RNG restored after ProtoTail attach", flush=True)
     model = model.to(device)
     rank_audit_enabled = (
         bool(arguments.rank_audit)
@@ -1127,6 +1198,9 @@ def main(allowed_baseline: str | None = None) -> None:
     context["enable_novel_pseudo"] = bool(
         baseline_config.get("enable_novel_pseudo", False)
     )
+    # --paired-rng: TrainingEngine reseeds from this value at the start of
+    # every epoch, so a host run and a plugin run draw the same batches.
+    context["paired_rng_seed"] = int(seed) if paired_rng else None
     context["kmeans_backend"] = arguments.kmeans_backend
     context["kmeans_n_init"] = arguments.kmeans_n_init
     context["kmeans_max_iter"] = arguments.kmeans_max_iter
@@ -1257,8 +1331,10 @@ def main(allowed_baseline: str | None = None) -> None:
             f"part_w={method_settings['part_weight']} temp={method_settings['temperature']} "
             f"gate_reg={method_settings['gate_bound_weight']} "
             f"TA={'ON rho=%s' % method_settings.get('proto_ta_rho') if method_settings.get('proto_ta') else 'OFF'} "
-            f"CA={'ON s=%s warmup=%s ramp=%s' % (method_settings.get('proto_ca_scale'), method_settings.get('proto_ca_warmup'), method_settings.get('proto_ca_ramp')) if method_settings.get('proto_ca') else 'OFF'}"
+            f"CA={'ON s=%s warmup=%s ramp=%s' % (method_settings.get('proto_ca_scale'), method_settings.get('proto_ca_warmup'), method_settings.get('proto_ca_ramp')) if method_settings.get('proto_ca') else 'OFF'} "
+            f"READ_ONLY={'ON (no plugin gradient into backbone/global head)' if method_settings.get('proto_read_only') else 'OFF'}"
         )
+    print(f"[PAIRED RNG] {'ON (reseed every epoch, seed=%d)' % seed if paired_rng else 'OFF'}")
     print("=" * 68 + "\n")
 
     from prototail_gcd.pseudo import PromotionStore, PaperDualSelector
@@ -1939,6 +2015,10 @@ def main(allowed_baseline: str | None = None) -> None:
         "checkpoint_best_unlabeled": str(best_unl_checkpoint_path.name),
         "checkpoint_best_test": str(best_checkpoint_path.name),
     }
+    summary_data["proto_mode"] = proto_mode
+    summary_data["method_applied"] = method is not None
+    summary_data["proto_read_only"] = bool(proto_read_only)
+    summary_data["paired_rng"] = bool(paired_rng)
     if schedule_auditor is not None:
         summary_data["schedule_audit"] = schedule_auditor.build_summary_extra()
     if v4_spec is not None:

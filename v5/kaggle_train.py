@@ -594,6 +594,8 @@ def main() -> None:
     parser.add_argument("--proto-ca-warmup", type=int, default=None, help="CA: epochs with s(t)=0 (default: 5)")
     parser.add_argument("--proto-ca-ramp", type=int, default=None, help="CA: ramp epochs (default: 3)")
     parser.add_argument("--proto-ca-scale", type=float, default=None, help="CA: steady-state gradient scale (default: 0.2)")
+    parser.add_argument("--proto-read-only", action="store_true", default=False, help="Diagnostic: no Prototype gradient into backbone/global head")
+    parser.add_argument("--paired-rng", action="store_true", default=False, help="Restore RNG after attach + reseed every epoch (paired host/plugin runs)")
     parser.add_argument(
         "--use-momentum-teacher",
         "--use_momentum_teacher",
@@ -833,6 +835,10 @@ def main() -> None:
         cmd.extend(["--proto-ca-ramp", str(args.proto_ca_ramp)])
     if getattr(args, "proto_ca_scale", None) is not None:
         cmd.extend(["--proto-ca-scale", str(args.proto_ca_scale)])
+    if getattr(args, "proto_read_only", False):
+        cmd.append("--proto-read-only")
+    if getattr(args, "paired_rng", False):
+        cmd.append("--paired-rng")
     if getattr(args, "use_momentum_teacher", None) is True:
         cmd.append("--use-momentum-teacher")
     elif getattr(args, "use_momentum_teacher", None) is False:

@@ -2,12 +2,24 @@
 
 from typing import Any, Callable, Iterable, Mapping
 
-from prototail_gcd.diagnostics import audit
+import random
+
+import numpy as np
 import torch
 
+from prototail_gcd.diagnostics import audit
 from prototail_gcd.contracts import TrainingBatch
 
 
+def reseed_epoch(seed: int, epoch: int) -> int:
+    """Reseed torch / numpy / random from (seed, epoch); return the seed used."""
+    value = (int(seed) * 100003 + int(epoch)) % (2**31 - 1)
+    torch.manual_seed(value)
+    if torch.cuda.is_available():
+        torch.cuda.manual_seed_all(value)
+    np.random.seed(value)
+    random.seed(value)
+    return value
 
 
 def make_grad_scaler(enabled: bool) -> Any:
@@ -318,6 +330,11 @@ class TrainingEngine:
                 )
         totals: dict[str, float] = {}
         batch_count = 0
+        paired_seed = self.context.get("paired_rng_seed")
+        if paired_seed is not None:
+            # --paired-rng: same sampler draws and worker seeds as the host
+            # run, whatever else consumed the RNG before this epoch.
+            reseed_epoch(int(paired_seed), int(epoch))
         for batch in batches:
             batch_losses = self.train_batch(batch, epoch)
             for name, value in batch_losses.items():
