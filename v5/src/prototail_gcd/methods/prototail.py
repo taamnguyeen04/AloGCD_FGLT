@@ -364,7 +364,13 @@ class ProtoTailPlugin:
         if classifier.logits is None or patch_branch.patch_tokens is None:
             raise ValueError("ProtoTail received incomplete baseline outputs")
         patch_tokens = patch_branch.patch_tokens
-        if bool(self.config.get("detach_part_backbone", False)):
+        if (
+            bool(self.config.get("detach_part_backbone", False))
+            or bool(self.config.get("proto_read_only", False))
+            or bool(self.config.get("proto_detach_patch", False))
+        ):
+            # v7 "dpatch": the part module still trains, but no plugin
+            # gradient reaches the contrastive backbone through patch tokens.
             patch_tokens = patch_tokens.detach()
         # CA path 1: patch-token path into the contrastive backbone. The native
         # contrastive losses keep using the unscaled tokens; only the Prototype
@@ -522,6 +528,13 @@ class ProtoTailPlugin:
                 if torch.is_tensor(ce_features) and ce_features.shape[0] == logits.shape[0]:
                     s = float(values.get("proto_scale", self._last_proto_scale))
                     ca_logits = self._classification_head(scale_grad(ce_features, s))
+            if bool(self.config.get("proto_read_only", False)) or bool(
+                self.config.get("proto_detach_logits", False)
+            ):
+                # Read-only diagnostic / v7 "dlogit": the fused CE must not
+                # move the global classification head or the classification
+                # backbone (patch path untouched unless dpatch/read-only).
+                ca_logits = logits.detach()
             if is_simgcd:
                 view_count = logits.shape[0] // batch_size
                 fused_logits = (
@@ -655,6 +668,17 @@ class ProtoTailPlugin:
             * capacity_loss
             + spatial_weight * spatial_loss
         )
+        # v7 loss window ("late" / "early-only"): outside [start, end) the
+        # plugin sends exactly zero gradient anywhere. The graph is kept
+        # (x 0.0) so every plugin optimizer still records grads under AMP.
+        window_start = self.config.get("proto_loss_start_epoch")
+        window_end = self.config.get("proto_loss_end_epoch")
+        outside = (window_start is not None and epoch < int(window_start)) or (
+            window_end is not None and epoch >= int(window_end)
+        )
+        if outside:
+            losses["total"] = losses["total"] * 0.0
+        losses["window_on"] = logits.new_tensor(0.0 if outside else 1.0)
         if is_simgcd:
             losses["aux_fused"] = losses["part_classification"]
             losses["gate"] = losses["gate_regularization"]

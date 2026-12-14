@@ -92,6 +92,12 @@ def test_auto_is_noop():
 
 def test_recipe_composes_with_proto_in_main_flow():
     """--v4-mode must not clear --proto p0 (the C7 composition requirement)."""
+    # v6: the old string check passed while m1/m2 + p0 left method.enabled
+    # False. Check the behaviour instead (see tests/test_v6_fix.py too).
     source = TRAIN.read_text(encoding="utf-8")
-    assert "if not proto_on:" in source
     assert "Prototype plugin is orthogonal and can be layered on top" in source
+    assert "use_parts, method_config[\"enabled\"] = resolve_method_activation(" in source
+    assert train.resolve_method_activation(
+        v4_active=True, v3_spec=None, proto_on=True, use_parts=True,
+        enable_prototail_flag=False, yaml_enabled=False,
+    ) == (True, True)

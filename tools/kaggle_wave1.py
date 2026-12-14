@@ -409,6 +409,62 @@ BATCHES: dict[str, dict[str, object]] = {
         ],
         "gate": "Internally comparable only; tag results legacy until the SSB split exists.",
     },
+    # ------------------------------------------------------------------
+    # v6 (13/12): every v5 run of hw/m1/m2 + --proto had the plugin
+    # DISABLED. These are the first valid Prototype runs on M1/M2, paired
+    # with their host so the difference is not batch-order noise.
+    # ------------------------------------------------------------------
+    "6-v6-decide": {
+        "title": "v6 Decide - ImageNet-100-LT seed 0: does P0 help a stable host, and does it harm the backbone?",
+        "runs": [
+            ("m2-pr", "in100", 0, "v6"),
+            ("m2-p0-pr", "in100", 0, "v6"),
+            ("m2-p0-ro-pr", "in100", 0, "v6"),
+            ("m1-pr", "in100", 0, "v6"),
+            ("m1-p0-pr", "in100", 0, "v6"),
+        ],
+        "gate": (
+            "Window means (ep50-100, KM-5). m2-p0-pr vs m2-pr: Concat All, Global All, "
+            "K-Few, U-Few. m2-p0-ro-pr Global vs m2-pr Global says whether harm is via gradient."
+        ),
+    },
+    # ------------------------------------------------------------------
+    # v7 (14/12): find WHY P0 hurts Novel. One run per hypothesis, all
+    # paired with the host (same seed, --paired-rng).
+    # ------------------------------------------------------------------
+    "8-v7-diag": {
+        "title": "v7 Diag - ImageNet-100-LT seed 0: CE dosage (H1), patch path (H2), prior (H3), snapshots",
+        "runs": [
+            ("m2-snap-pr", "in100", 0, "v7"),
+            ("m2-p0-snap-pr", "in100", 0, "v7"),
+            ("m2-xce-pr", "in100", 0, "v7"),
+            ("m2-p0-dlogit-pr", "in100", 0, "v7"),
+            ("m2-oprior-pr", "in100", 0, "v7"),
+        ],
+        "gate": (
+            "Compare every run with m2-snap-pr (and m2-pr v6 for noise): Global KM window, Novel, U-Few, "
+            "Nov->Kn leak, ActiveNovCols, ep6 rank/cos0. Decision table in ProtoTail_v7 md section 5."
+        ),
+    },
+    "9-v7-followup": {
+        "title": "v7 Follow-up - only after 8-v7-diag is read",
+        "runs": [
+            ("m2-p0-dpatch-pr", "in100", 0, "v7"),
+            ("m2-p0-late-pr", "in100", 0, "v7"),
+            ("m2-p0-early-pr", "in100", 0, "v7"),
+        ],
+        "gate": "Launch only the rows that the 8-v7-diag decision table points to.",
+    },
+    "7-v6-seeds": {
+        "title": "v6 Seeds - only if 6-v6-decide shows a variant >= host + 0.5 pp",
+        "runs": [
+            ("m2-pr", "in100", 1, "v6"),
+            ("m2-p0-pr", "in100", 1, "v6"),
+            ("m2-pr", "in100", 2, "v6"),
+            ("m2-p0-pr", "in100", 2, "v6"),
+        ],
+        "gate": "Replace m2-p0-pr by the winning variant (e.g. m2-p0-ro-pr) before launching.",
+    },
 }
 
 # `r1-p0-ta` is spelled out rather than aliased because the docx C row uses it.
@@ -462,6 +518,74 @@ EXP_SPECS: dict[str, tuple[list[str], str]] = {
         "R1 + P0 + tail-aware capacity (L_cap on)",
     ),
     "ep0": (["--eval-only-ep0"], "Epoch-0 frozen reference (no training)"),
+    # --- v6: paired-RNG runs (host and plugin draw the same batches) ---
+    "m1-pr": (["--recipe", "m1", "--paired-rng"], "v6 host: M1, paired RNG"),
+    "m1-p0-pr": (
+        ["--recipe", "m1", "--proto", "p0", "--paired-rng"],
+        "v6: M1 + P0 (activation fixed), paired RNG",
+    ),
+    "m1-p0-ro-pr": (
+        ["--recipe", "m1", "--proto", "p0", "--proto-read-only", "--paired-rng"],
+        "v6 diagnostic: M1 + P0 read-only (no plugin gradient into backbone/head)",
+    ),
+    "m2-pr": (["--recipe", "m2", "--paired-rng"], "v6 host: M2, paired RNG"),
+    "m2-p0-pr": (
+        ["--recipe", "m2", "--proto", "p0", "--paired-rng"],
+        "v6: M2 + P0 (activation fixed), paired RNG",
+    ),
+    "m2-p0-ro-pr": (
+        ["--recipe", "m2", "--proto", "p0", "--proto-read-only", "--paired-rng"],
+        "v6 diagnostic: M2 + P0 read-only (no plugin gradient into backbone/head)",
+    ),
+    "m2-p0-tail-pr": (
+        ["--recipe", "m2", "--proto", "p0", "--proto-tail", "--paired-rng"],
+        "v6: M2 + P0 + tail-aware capacity, paired RNG",
+    ),
+    "m2-p0-ro-tail-pr": (
+        ["--recipe", "m2", "--proto", "p0", "--proto-read-only", "--proto-tail", "--paired-rng"],
+        "v6: M2 + P0 read-only + tail-aware capacity, paired RNG",
+    ),
+    # --- v7 (14/12): root-cause diagnostics. Snapshots feed tools/offline/*.
+    "m2-snap-pr": (
+        ["--recipe", "m2", "--paired-rng", "--save-epochs", "5,6,7,10,20,50,100",
+         "--grad-probe-epochs", "1,3,5,6,7,8,10,12,15,20,30,50,80,100"],
+        "v7: M2 host re-run (= m2-pr) + snapshots + gradient probe; also the same-seed noise check",
+    ),
+    "m2-p0-snap-pr": (
+        ["--recipe", "m2", "--proto", "p0", "--paired-rng", "--save-epochs", "5,6,7,10,20,50,100",
+         "--grad-probe-epochs", "1,3,5,6,7,8,10,12,15,20,30,50,80,100"],
+        "v7: M2 + P0 re-run (= m2-p0-pr) + snapshots + gradient probe",
+    ),
+    "m2-xce-pr": (
+        ["--recipe", "m2", "--paired-rng", "--extra-ce-weight", "1.0", "--save-epochs", "5,6,7,10,20,50,100",
+         "--grad-probe-epochs", "1,3,5,6,7,8,10,12,15,20,30,50,80,100"],
+        "v7 H1: host + P0's fused CE WITHOUT the part term (is the harm just extra Known CE?)",
+    ),
+    "m2-p0-dlogit-pr": (
+        ["--recipe", "m2", "--proto", "p0", "--proto-detach-logits", "--paired-rng",
+         "--save-epochs", "5,6,10,100", "--grad-probe-epochs", "1,5,6,7,10,20,50,100"],
+        "v7 H2: P0 with detached global logits (only the patch-token path reaches the host)",
+    ),
+    "m2-oprior-pr": (
+        ["--recipe", "m2", "--paired-rng", "--prior-mode", "oracle", "--save-epochs", "10,100",
+         "--grad-probe-epochs", "1,6,10,50,100"],
+        "v7 H3 DIAGNOSTIC: host with the TRUE class prior (upper bound; never a paper number)",
+    ),
+    "m2-p0-dpatch-pr": (
+        ["--recipe", "m2", "--proto", "p0", "--proto-detach-patch", "--paired-rng",
+         "--grad-probe-epochs", "1,5,6,7,10,20,50,100"],
+        "v7: P0 with detached patch tokens (only the global-logit path reaches the host)",
+    ),
+    "m2-p0-late-pr": (
+        ["--recipe", "m2", "--proto", "p0", "--proto-loss-start-epoch", "21", "--paired-rng",
+         "--grad-probe-epochs", "1,6,10,20,21,22,25,30,50,100"],
+        "v7: P0 loss OFF until ep20 (plugin joins after the unfreeze transient)",
+    ),
+    "m2-p0-early-pr": (
+        ["--recipe", "m2", "--proto", "p0", "--proto-loss-end-epoch", "10", "--paired-rng",
+         "--grad-probe-epochs", "1,5,6,7,10,11,20,50,100"],
+        "v7: P0 loss ON only ep1-10, then zero (pure lock-in test: read Global KM)",
+    ),
 }
 
 EXP_ALIASES = {

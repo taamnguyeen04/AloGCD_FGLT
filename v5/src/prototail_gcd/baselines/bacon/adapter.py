@@ -645,6 +645,36 @@ class BaConAdapter:
                     kmeans_n_init=4,
                     kmeans_max_iter=300,
                 )
+        prior_mode = str(context.get("prior_mode") or "estimated")
+        if prior_mode == "oracle":
+            # v7 DIAGNOSTIC ONLY: true train counts (uses unlabeled ground
+            # truth). Upper bound for "how much does the prior matter".
+            from prototail_gcd.v7_diag import oracle_prior
+
+            class_counts = context.get("class_counts")
+            if class_counts is None:
+                raise RuntimeError("--prior-mode oracle needs dataset class_counts")
+            frequencies = oracle_prior(
+                class_counts,
+                int(context["num_known_classes"]),
+                device=frequencies.device,
+            )
+        elif prior_mode != "estimated":
+            raise ValueError(f"Unsupported prior_mode: {prior_mode}")
+        try:
+            from prototail_gcd.v7_diag import prior_summary
+
+            print(
+                f"[FREQ DETAIL] Epoch {epoch + 1} mode={prior_mode} | "
+                + prior_summary(
+                    frequencies,
+                    int(context["num_known_classes"]),
+                    float(config.get("distribution_power", 1.1)),
+                ),
+                flush=True,
+            )
+        except Exception as exc:  # logging must never stop training
+            print(f"[FREQ DETAIL] unavailable: {exc!r}", flush=True)
         adjustment = distribution_logit_adjustment(
             frequencies,
             strength=float(config["logit_adjustment_strength"]),

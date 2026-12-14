@@ -2,12 +2,24 @@
 
 from typing import Any, Callable, Iterable, Mapping
 
-from prototail_gcd.diagnostics import audit
+import random
+
+import numpy as np
 import torch
 
+from prototail_gcd.diagnostics import audit
 from prototail_gcd.contracts import TrainingBatch
 
 
+def reseed_epoch(seed: int, epoch: int) -> int:
+    """Reseed torch / numpy / random from (seed, epoch); return the seed used."""
+    value = (int(seed) * 100003 + int(epoch)) % (2**31 - 1)
+    torch.manual_seed(value)
+    if torch.cuda.is_available():
+        torch.cuda.manual_seed_all(value)
+    np.random.seed(value)
+    random.seed(value)
+    return value
 
 
 def make_grad_scaler(enabled: bool) -> Any:
@@ -84,43 +96,16 @@ class TrainingEngine:
                 )
             seen_parameter_ids.update(current_ids)
 
-    def train_batch(
+    def _forward_losses(
         self,
         batch: TrainingBatch,
         epoch: int,
-    ) -> dict[str, float]:
+        *,
+        probe: bool = False,
+    ) -> tuple[Any, dict[str, Any], torch.Tensor, dict[str, Any], Any]:
+        """Forward + every loss of one batch (no backward). Shared by
+        train_batch and the v7 gradient probe (probe=True skips audits)."""
         device = next(self.model.parameters()).device
-        # Persistent D1/D2 promotion store: accepted pseudo-labels become
-        # supervised targets; an accepted sample is never relabeled.
-        store = self.context.get("promotion_store")
-        if store is not None and len(store) > 0:
-            sids = batch.sample_ids.cpu().numpy().tolist()
-            promoted_lookup = store.lookup(sids)
-            if promoted_lookup:
-                new_targets = batch.known_targets.clone()
-                new_mask = batch.labeled_mask.clone()
-                orig_mask = (
-                    batch.original_labeled_mask.clone()
-                    if batch.original_labeled_mask is not None
-                    else batch.labeled_mask.clone()
-                )
-                for idx, sid in enumerate(sids):
-                    if not orig_mask[idx] and sid in promoted_lookup:
-                        new_targets[idx] = promoted_lookup[sid]
-                        new_mask[idx] = True
-                batch = TrainingBatch(
-                    views=batch.views,
-                    known_targets=new_targets,
-                    labeled_mask=new_mask,
-                    sample_ids=batch.sample_ids,
-                    original_labeled_mask=orig_mask,
-                )
-
-        batch = batch.to(device)
-        self.model.train()
-        for optimizer in self.optimizers.values():
-            optimizer.zero_grad(set_to_none=True)
-
         step_context = {**self.context, "epoch": epoch}
         shared_frozen_tokens: torch.Tensor | None = None
         v4_ep0_anchor = self.context.get("v4_ep0_anchor")
@@ -189,7 +174,8 @@ class TrainingEngine:
                 output = self.baseline.forward(self.model, batch)
             if self.method is not None:
                 output = self.method.augment_output(output, step_context)
-                audit("visit", batch, output, step_context)
+                if not probe:
+                    audit("visit", batch, output, step_context)
             losses = self.baseline.compute_losses(
                 output,
                 batch,
@@ -201,6 +187,20 @@ class TrainingEngine:
                 raise TypeError(
                     "baseline losses must contain a scalar tensor named 'total'"
                 )
+            # v7 diagnostic "xce": ProtoTail's fused CE without the part term.
+            xce_weight = float(self.context.get("extra_ce_weight") or 0.0)
+            if xce_weight > 0.0:
+                from prototail_gcd.v7_diag import extra_labeled_ce
+
+                xce = extra_labeled_ce(
+                    output,
+                    batch,
+                    temperature=float(self.context.get("extra_ce_temperature", 0.1)),
+                )
+                if xce is not None:
+                    total_loss = total_loss + xce_weight * xce
+                    losses = {**losses, "extra_ce": xce, "total": total_loss}
+            method_total = None
             if self.method is not None:
                 method_losses = self.method.compute_losses(
                     output,
@@ -239,6 +239,71 @@ class TrainingEngine:
                 if "loss_ce" in losses:
                     losses["loss_ce"] = losses["loss_ce"] + method_total
                 total_loss = losses["total"]
+        return output, losses, total_loss, step_context, method_total
+
+    def _run_grad_probe(self, batch: TrainingBatch, epoch: int) -> None:
+        import json
+
+        from prototail_gcd.v7_diag import format_probe, run_grad_probe
+
+        bn_state = {
+            name: buf.detach().clone()
+            for name, buf in self.model.named_buffers()
+            if name.endswith(("running_mean", "running_var", "num_batches_tracked"))
+        }
+        try:
+            record = run_grad_probe(self, batch, epoch)
+            for line in format_probe(record):
+                print(line, flush=True)
+            print("[GRAD PROBE JSON] " + json.dumps(record, allow_nan=False, default=str), flush=True)
+            self.context.setdefault("grad_probe_records", []).append(record)
+        except Exception as exc:  # a probe must never kill a training run
+            print(f"[GRAD PROBE] ep={int(epoch) + 1} failed: {exc!r}", flush=True)
+        finally:
+            if bn_state:
+                with torch.no_grad():
+                    for name, buf in self.model.named_buffers():
+                        if name in bn_state:
+                            buf.copy_(bn_state[name])
+
+    def train_batch(
+        self,
+        batch: TrainingBatch,
+        epoch: int,
+    ) -> dict[str, float]:
+        device = next(self.model.parameters()).device
+        # Persistent D1/D2 promotion store: accepted pseudo-labels become
+        # supervised targets; an accepted sample is never relabeled.
+        store = self.context.get("promotion_store")
+        if store is not None and len(store) > 0:
+            sids = batch.sample_ids.cpu().numpy().tolist()
+            promoted_lookup = store.lookup(sids)
+            if promoted_lookup:
+                new_targets = batch.known_targets.clone()
+                new_mask = batch.labeled_mask.clone()
+                orig_mask = (
+                    batch.original_labeled_mask.clone()
+                    if batch.original_labeled_mask is not None
+                    else batch.labeled_mask.clone()
+                )
+                for idx, sid in enumerate(sids):
+                    if not orig_mask[idx] and sid in promoted_lookup:
+                        new_targets[idx] = promoted_lookup[sid]
+                        new_mask[idx] = True
+                batch = TrainingBatch(
+                    views=batch.views,
+                    known_targets=new_targets,
+                    labeled_mask=new_mask,
+                    sample_ids=batch.sample_ids,
+                    original_labeled_mask=orig_mask,
+                )
+
+        batch = batch.to(device)
+        self.model.train()
+        for optimizer in self.optimizers.values():
+            optimizer.zero_grad(set_to_none=True)
+
+        output, losses, total_loss, step_context, _method_total = self._forward_losses(batch, epoch)
 
         if self.use_fp16 and device.type == "cuda":
             self.scaler.scale(total_loss).backward()
@@ -318,7 +383,19 @@ class TrainingEngine:
                 )
         totals: dict[str, float] = {}
         batch_count = 0
+        paired_seed = self.context.get("paired_rng_seed")
+        if paired_seed is not None:
+            # --paired-rng: same sampler draws and worker seeds as the host
+            # run, whatever else consumed the RNG before this epoch.
+            reseed_epoch(int(paired_seed), int(epoch))
+        probe_epochs = tuple(self.context.get("grad_probe_epochs") or ())
+        probe_pending = (int(epoch) + 1) in probe_epochs
         for batch in batches:
+            if probe_pending:
+                # v7: gradient anatomy on the first batch of this epoch. Pure
+                # measurement (RNG, BN buffers and .grad are left untouched).
+                probe_pending = False
+                self._run_grad_probe(batch, epoch)
             batch_losses = self.train_batch(batch, epoch)
             for name, value in batch_losses.items():
                 totals[name] = totals.get(name, 0.0) + value

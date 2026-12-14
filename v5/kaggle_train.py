@@ -594,6 +594,17 @@ def main() -> None:
     parser.add_argument("--proto-ca-warmup", type=int, default=None, help="CA: epochs with s(t)=0 (default: 5)")
     parser.add_argument("--proto-ca-ramp", type=int, default=None, help="CA: ramp epochs (default: 3)")
     parser.add_argument("--proto-ca-scale", type=float, default=None, help="CA: steady-state gradient scale (default: 0.2)")
+    parser.add_argument("--proto-read-only", action="store_true", default=False, help="Diagnostic: no Prototype gradient into backbone/global head")
+    parser.add_argument("--paired-rng", action="store_true", default=False, help="Restore RNG after attach + reseed every epoch (paired host/plugin runs)")
+    # v7 diagnostics (forwarded verbatim to train.py)
+    parser.add_argument("--proto-detach-logits", action="store_true", default=False)
+    parser.add_argument("--proto-detach-patch", action="store_true", default=False)
+    parser.add_argument("--proto-loss-start-epoch", type=int, default=None)
+    parser.add_argument("--proto-loss-end-epoch", type=int, default=None)
+    parser.add_argument("--extra-ce-weight", type=float, default=None)
+    parser.add_argument("--prior-mode", choices=("estimated", "oracle"), default=None)
+    parser.add_argument("--save-epochs", type=str, default=None)
+    parser.add_argument("--grad-probe-epochs", type=str, default=None)
     parser.add_argument(
         "--use-momentum-teacher",
         "--use_momentum_teacher",
@@ -833,6 +844,25 @@ def main() -> None:
         cmd.extend(["--proto-ca-ramp", str(args.proto_ca_ramp)])
     if getattr(args, "proto_ca_scale", None) is not None:
         cmd.extend(["--proto-ca-scale", str(args.proto_ca_scale)])
+    if getattr(args, "proto_read_only", False):
+        cmd.append("--proto-read-only")
+    if getattr(args, "paired_rng", False):
+        cmd.append("--paired-rng")
+    if getattr(args, "proto_detach_logits", False):
+        cmd.append("--proto-detach-logits")
+    if getattr(args, "proto_detach_patch", False):
+        cmd.append("--proto-detach-patch")
+    for flag, attr in (
+        ("--proto-loss-start-epoch", "proto_loss_start_epoch"),
+        ("--proto-loss-end-epoch", "proto_loss_end_epoch"),
+        ("--extra-ce-weight", "extra_ce_weight"),
+        ("--prior-mode", "prior_mode"),
+        ("--save-epochs", "save_epochs"),
+        ("--grad-probe-epochs", "grad_probe_epochs"),
+    ):
+        value = getattr(args, attr, None)
+        if value is not None:
+            cmd.extend([flag, str(value)])
     if getattr(args, "use_momentum_teacher", None) is True:
         cmd.append("--use-momentum-teacher")
     elif getattr(args, "use_momentum_teacher", None) is False:
