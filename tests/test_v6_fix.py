@@ -157,6 +157,11 @@ def test_late_loss_start_zeros_before_threshold_and_trains_at_threshold():
     assert at["plugin_parts"] > 0.0
 
 
+def test_engine_skips_optimizers_without_grads():
+    engine_src = (SRC / "prototail_gcd" / "training" / "engine.py").read_text(encoding="utf-8")
+    assert "param.grad is not None" in engine_src
+
+
 # ---------------------------------------------------------------- paired RNG
 def test_reseed_epoch_is_deterministic_and_epoch_dependent():
     reseed_epoch(0, 3)

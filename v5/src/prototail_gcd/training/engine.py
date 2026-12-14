@@ -256,13 +256,23 @@ class TrainingEngine:
             self.scaler.scale(total_loss).backward()
             audit("gradients", self.model, self.scaler)
             for optimizer in self.optimizers.values():
-                self.scaler.step(optimizer)
+                if any(
+                    param.grad is not None
+                    for group in optimizer.param_groups
+                    for param in group["params"]
+                ):
+                    self.scaler.step(optimizer)
             self.scaler.update()
         else:
             total_loss.backward()
             audit("gradients", self.model, None)
             for optimizer in self.optimizers.values():
-                optimizer.step()
+                if any(
+                    param.grad is not None
+                    for group in optimizer.param_groups
+                    for param in group["params"]
+                ):
+                    optimizer.step()
         if self.teacher is not None:
             total_epochs = int(self.context.get("total_epochs", 200))
             if hasattr(self.model, "backbone") and hasattr(self.model, "projector"):
