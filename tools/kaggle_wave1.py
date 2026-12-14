@@ -518,6 +518,18 @@ EXP_SPECS: dict[str, tuple[list[str], str]] = {
         ["--recipe", "m2", "--proto", "p0", "--proto-read-only", "--proto-tail", "--paired-rng"],
         "v6: M2 + P0 read-only + tail-aware capacity, paired RNG",
     ),
+    "m2-p0-dlogit-pr": (
+        ["--recipe", "m2", "--proto", "p0", "--proto-detach-logits", "--paired-rng"],
+        "v6 diagnostic: M2 + P0 with detached global logits (keep patch-token gradient), paired RNG",
+    ),
+    "m2-p0-late-pr": (
+        ["--recipe", "m2", "--proto", "p0", "--proto-loss-start-epoch", "30", "--paired-rng"],
+        "v6 diagnostic/fix: M2 + P0 with plugin losses enabled from ep31 (0-based 30), paired RNG",
+    ),
+    "m2-p0-dpatch-pr": (
+        ["--recipe", "m2", "--proto", "p0", "--proto-detach-patch", "--paired-rng"],
+        "v6 diagnostic: M2 + P0 with detached patch tokens (keep global-logit gradient), paired RNG",
+    ),
 }
 
 EXP_ALIASES = {

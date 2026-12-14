@@ -796,6 +796,33 @@ def main(allowed_baseline: str | None = None) -> None:
         ),
     )
     parser.add_argument(
+        "--proto-detach-logits",
+        action="store_true",
+        default=False,
+        help=(
+            "Diagnostic: fused CE uses detached global logits while keeping "
+            "gradient through patch tokens (requires --proto p0)"
+        ),
+    )
+    parser.add_argument(
+        "--proto-detach-patch",
+        action="store_true",
+        default=False,
+        help=(
+            "Diagnostic: detach patch tokens while keeping gradient through "
+            "global logits (requires --proto p0)"
+        ),
+    )
+    parser.add_argument(
+        "--proto-loss-start-epoch",
+        type=int,
+        default=0,
+        help=(
+            "Start enabling Prototype plugin losses at this 0-based epoch "
+            "(e.g. 30 = 1-based ep31, when bank updates start; requires --proto p0)"
+        ),
+    )
+    parser.add_argument(
         "--paired-rng",
         action="store_true",
         default=False,
@@ -922,11 +949,22 @@ def main(allowed_baseline: str | None = None) -> None:
             "attached (method.enabled is false). Refusing to run."
         )
     proto_read_only = bool(getattr(arguments, "proto_read_only", False))
+    proto_detach_logits = bool(getattr(arguments, "proto_detach_logits", False))
+    proto_detach_patch = bool(getattr(arguments, "proto_detach_patch", False))
+    proto_loss_start_epoch = int(getattr(arguments, "proto_loss_start_epoch", 0) or 0)
     paired_rng = bool(getattr(arguments, "paired_rng", False))
     if proto_read_only and not proto_on:
         raise ValueError("--proto-read-only requires --proto p0")
-    if proto_read_only and bool(getattr(arguments, "proto_ca", False)):
-        raise ValueError("--proto-read-only and --proto-ca cannot be combined")
+    if proto_detach_logits and not proto_on:
+        raise ValueError("--proto-detach-logits requires --proto p0")
+    if proto_detach_patch and not proto_on:
+        raise ValueError("--proto-detach-patch requires --proto p0")
+    if proto_loss_start_epoch < 0:
+        raise ValueError("--proto-loss-start-epoch must be >= 0")
+    if proto_loss_start_epoch > 0 and not proto_on:
+        raise ValueError("--proto-loss-start-epoch requires --proto p0")
+    if (proto_read_only or proto_detach_logits) and bool(getattr(arguments, "proto_ca", False)):
+        raise ValueError("--proto-read-only / --proto-detach-logits and --proto-ca cannot be combined")
     method_settings = method_config.get("config", {})
     if not isinstance(method_settings, dict):
         raise ValueError("method.config must be a mapping")
@@ -965,6 +1003,12 @@ def main(allowed_baseline: str | None = None) -> None:
         method_settings["proto_ca_scale"] = float(arguments.proto_ca_scale)
     if proto_read_only:
         method_settings["proto_read_only"] = True
+    if proto_detach_logits:
+        method_settings["proto_detach_logits"] = True
+    if proto_detach_patch:
+        method_settings["proto_detach_patch"] = True
+    if proto_loss_start_epoch > 0:
+        method_settings["proto_loss_start_epoch"] = proto_loss_start_epoch
     if v3_spec is not None:
         method_settings["fixed_capacity_gates"] = bool(v3_spec.fixed_capacity_gates)
         method_settings["detach_part_backbone"] = bool(getattr(arguments, "detach_part_backbone", False))
@@ -1332,7 +1376,10 @@ def main(allowed_baseline: str | None = None) -> None:
             f"gate_reg={method_settings['gate_bound_weight']} "
             f"TA={'ON rho=%s' % method_settings.get('proto_ta_rho') if method_settings.get('proto_ta') else 'OFF'} "
             f"CA={'ON s=%s warmup=%s ramp=%s' % (method_settings.get('proto_ca_scale'), method_settings.get('proto_ca_warmup'), method_settings.get('proto_ca_ramp')) if method_settings.get('proto_ca') else 'OFF'} "
-            f"READ_ONLY={'ON (no plugin gradient into backbone/global head)' if method_settings.get('proto_read_only') else 'OFF'}"
+            f"READ_ONLY={'ON (no plugin gradient into backbone/global head)' if method_settings.get('proto_read_only') else 'OFF'} "
+            f"DETACH_LOGITS={'ON' if method_settings.get('proto_detach_logits') else 'OFF'} "
+            f"DETACH_PATCH={'ON' if method_settings.get('proto_detach_patch') else 'OFF'} "
+            f"LOSS_START={int(method_settings.get('proto_loss_start_epoch', 0))}"
         )
     print(f"[PAIRED RNG] {'ON (reseed every epoch, seed=%d)' % seed if paired_rng else 'OFF'}")
     print("=" * 68 + "\n")
@@ -2018,6 +2065,9 @@ def main(allowed_baseline: str | None = None) -> None:
     summary_data["proto_mode"] = proto_mode
     summary_data["method_applied"] = method is not None
     summary_data["proto_read_only"] = bool(proto_read_only)
+    summary_data["proto_detach_logits"] = bool(proto_detach_logits)
+    summary_data["proto_detach_patch"] = bool(proto_detach_patch)
+    summary_data["proto_loss_start_epoch"] = int(proto_loss_start_epoch)
     summary_data["paired_rng"] = bool(paired_rng)
     if schedule_auditor is not None:
         summary_data["schedule_audit"] = schedule_auditor.build_summary_extra()

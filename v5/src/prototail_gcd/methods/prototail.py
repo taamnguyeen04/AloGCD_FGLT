@@ -364,8 +364,10 @@ class ProtoTailPlugin:
         if classifier.logits is None or patch_branch.patch_tokens is None:
             raise ValueError("ProtoTail received incomplete baseline outputs")
         patch_tokens = patch_branch.patch_tokens
-        if bool(self.config.get("detach_part_backbone", False)) or bool(
-            self.config.get("proto_read_only", False)
+        if (
+            bool(self.config.get("detach_part_backbone", False))
+            or bool(self.config.get("proto_read_only", False))
+            or bool(self.config.get("proto_detach_patch", False))
         ):
             patch_tokens = patch_tokens.detach()
         # CA path 1: patch-token path into the contrastive backbone. The native
@@ -524,9 +526,11 @@ class ProtoTailPlugin:
                 if torch.is_tensor(ce_features) and ce_features.shape[0] == logits.shape[0]:
                     s = float(values.get("proto_scale", self._last_proto_scale))
                     ca_logits = self._classification_head(scale_grad(ce_features, s))
-            if bool(self.config.get("proto_read_only", False)):
-                # Read-only diagnostic: the fused CE must not move the global
-                # classification head or the classification backbone.
+            if bool(self.config.get("proto_read_only", False)) or bool(
+                self.config.get("proto_detach_logits", False)
+            ):
+                # Read-only / detach-logits diagnostic: the fused CE must not
+                # move the global classification head or classification backbone.
                 ca_logits = logits.detach()
             if is_simgcd:
                 view_count = logits.shape[0] // batch_size
@@ -652,15 +656,21 @@ class ProtoTailPlugin:
             ) * entropy
             losses["spatial"] = spatial_loss
 
-        losses["total"] = (
-            float(self.config.get("part_loss_weight", 1.0))
-            * losses["part_classification"]
-            + float(self.config.get("gate_regularization_weight", 0.05))
-            * losses["gate_regularization"]
-            + capacity_weight
-            * capacity_loss
-            + spatial_weight * spatial_loss
-        )
+        loss_start = int(self.config.get("proto_loss_start_epoch", 0))
+        if loss_start > 0 and epoch < loss_start:
+            # Late-start diagnostic/fix: disable all plugin losses until the
+            # bank has real prototypes (e.g. epoch 30 = 1-based ep31).
+            losses["total"] = logits.new_zeros(())
+        else:
+            losses["total"] = (
+                float(self.config.get("part_loss_weight", 1.0))
+                * losses["part_classification"]
+                + float(self.config.get("gate_regularization_weight", 0.05))
+                * losses["gate_regularization"]
+                + capacity_weight
+                * capacity_loss
+                + spatial_weight * spatial_loss
+            )
         if is_simgcd:
             losses["aux_fused"] = losses["part_classification"]
             losses["gate"] = losses["gate_regularization"]

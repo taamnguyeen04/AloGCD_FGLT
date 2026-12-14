@@ -66,23 +66,25 @@ def test_v3_path_unchanged():
 
 
 # ----------------------------------------------------------------- read-only
-def _attach(read_only: bool):
+def _attach(read_only: bool = False, **extra):
     torch.manual_seed(0)
     backbone = nn.Sequential(nn.Linear(FEAT, FEAT))
     head = CosineClassifier(FEAT, CLASSES, norm_last_layer=False)
     model = BaConNetwork(backbone, head, nn.Sequential(nn.Linear(FEAT, FEAT)), None,
                          finetune_from_block=0)
     plugin = ProtoTailPlugin()
-    plugin.attach(model, {"num_slots": 2, "part_weight": 0.5, "temperature": 0.1,
-                          "part_loss_weight": 1.0, "gate_bound_weight": 0.05,
-                          "capacity_regularization_weight": 0.0,
-                          "gate_learning_rate": 0.01,
-                          "proto_read_only": read_only}, CLASSES, FEAT)
+    cfg = {"num_slots": 2, "part_weight": 0.5, "temperature": 0.1,
+           "part_loss_weight": 1.0, "gate_bound_weight": 0.05,
+           "capacity_regularization_weight": 0.0,
+           "gate_learning_rate": 0.01,
+           "proto_read_only": read_only}
+    cfg.update(extra)
+    plugin.attach(model, cfg, CLASSES, FEAT)
     return model, plugin
 
 
-def _grads(read_only: bool):
-    model, plugin = _attach(read_only)
+def _grads(read_only: bool = False, epoch: int = 10, **extra):
+    model, plugin = _attach(read_only, **extra)
     n, views = 4, 2
     raw_patch = torch.randn(views * n, 9, FEAT)
     raw_ce = torch.randn(views * n, FEAT)
@@ -95,7 +97,7 @@ def _grads(read_only: bool):
         "classification": BranchOutput(global_features=ce_feat, logits=logits),
         "contrastive": BranchOutput(global_features=cl_feat, patch_tokens=patch_tokens),
     })
-    context = {"epoch": 10, "estimated_frequencies": torch.ones(CLASSES)}
+    context = {"epoch": epoch, "estimated_frequencies": torch.ones(CLASSES)}
     out = plugin.augment_output(out, context)
     batch = TrainingBatch(
         views=(torch.zeros(n, 3, 4, 4),) * views,
@@ -105,7 +107,8 @@ def _grads(read_only: bool):
     )
     losses = plugin.compute_losses(out, batch, context)
     model.zero_grad(set_to_none=True)
-    losses["total"].backward()
+    if losses["total"].requires_grad:
+        losses["total"].backward()
 
     def norm(params):
         return sum(float(p.grad.norm()) for p in params if p.grad is not None)
@@ -127,6 +130,31 @@ def test_read_only_blocks_backbone_and_head_but_trains_parts():
     assert ro["classification_backbone"] == 0.0
     assert ro["classification_head"] == 0.0
     assert ro["plugin_parts"] > 0
+
+
+def test_detach_logits_blocks_head_but_keeps_patch_gradient():
+    g = _grads(proto_detach_logits=True)
+    assert g["classification_backbone"] == 0.0
+    assert g["classification_head"] == 0.0
+    assert g["contrastive_backbone"] > 0.0
+    assert g["plugin_parts"] > 0.0
+
+
+def test_detach_patch_blocks_contrastive_but_keeps_logit_gradient():
+    g = _grads(proto_detach_patch=True)
+    assert g["contrastive_backbone"] == 0.0
+    assert g["classification_backbone"] > 0.0
+    assert g["classification_head"] > 0.0
+    assert g["plugin_parts"] > 0.0
+
+
+def test_late_loss_start_zeros_before_threshold_and_trains_at_threshold():
+    before = _grads(epoch=29, proto_loss_start_epoch=30)
+    at = _grads(epoch=30, proto_loss_start_epoch=30)
+    assert all(v == 0.0 for v in before.values())
+    assert at["classification_head"] > 0.0
+    assert at["contrastive_backbone"] > 0.0
+    assert at["plugin_parts"] > 0.0
 
 
 # ---------------------------------------------------------------- paired RNG

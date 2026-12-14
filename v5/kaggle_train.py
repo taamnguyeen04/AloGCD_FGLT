@@ -595,6 +595,9 @@ def main() -> None:
     parser.add_argument("--proto-ca-ramp", type=int, default=None, help="CA: ramp epochs (default: 3)")
     parser.add_argument("--proto-ca-scale", type=float, default=None, help="CA: steady-state gradient scale (default: 0.2)")
     parser.add_argument("--proto-read-only", action="store_true", default=False, help="Diagnostic: no Prototype gradient into backbone/global head")
+    parser.add_argument("--proto-detach-logits", action="store_true", default=False, help="Diagnostic: detach global logits in fused CE, keep patch-token gradient")
+    parser.add_argument("--proto-detach-patch", action="store_true", default=False, help="Diagnostic: detach patch tokens, keep global-logit gradient")
+    parser.add_argument("--proto-loss-start-epoch", type=int, default=None, help="0-based epoch to start Prototype plugin losses (e.g. 30 = ep31)")
     parser.add_argument("--paired-rng", action="store_true", default=False, help="Restore RNG after attach + reseed every epoch (paired host/plugin runs)")
     parser.add_argument(
         "--use-momentum-teacher",
@@ -837,6 +840,12 @@ def main() -> None:
         cmd.extend(["--proto-ca-scale", str(args.proto_ca_scale)])
     if getattr(args, "proto_read_only", False):
         cmd.append("--proto-read-only")
+    if getattr(args, "proto_detach_logits", False):
+        cmd.append("--proto-detach-logits")
+    if getattr(args, "proto_detach_patch", False):
+        cmd.append("--proto-detach-patch")
+    if getattr(args, "proto_loss_start_epoch", None) is not None:
+        cmd.extend(["--proto-loss-start-epoch", str(args.proto_loss_start_epoch)])
     if getattr(args, "paired_rng", False):
         cmd.append("--paired-rng")
     if getattr(args, "use_momentum_teacher", None) is True:
