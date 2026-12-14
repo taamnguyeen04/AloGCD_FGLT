@@ -646,16 +646,20 @@ def main() -> None:
     if not config_path.is_file():
         raise FileNotFoundError(f"Configuration file not found: {config_path}")
 
-    # Auto-resolve dataset from Kaggle gcd-data
-    auto_data_root, auto_splits_root = _prepare_gcd_dataset(
-        dataset_slug=args.dataset_slug,
-        repo_root=repo_root,
-        dataset_name=args.dataset_name,
-        imb_ratio=args.imb_ratio,
-        split_tag=args.split_tag,
-    )
-    data_root = args.data_root or auto_data_root
-    splits_root = args.splits_root or auto_splits_root
+    # Auto-resolve dataset from Kaggle gcd-data only when paths are not given
+    if args.data_root and args.splits_root:
+        data_root = args.data_root
+        splits_root = args.splits_root
+    else:
+        auto_data_root, auto_splits_root = _prepare_gcd_dataset(
+            dataset_slug=args.dataset_slug,
+            repo_root=repo_root,
+            dataset_name=args.dataset_name,
+            imb_ratio=args.imb_ratio,
+            split_tag=args.split_tag,
+        )
+        data_root = args.data_root or auto_data_root
+        splits_root = args.splits_root or auto_splits_root
 
     # Output directory (with graceful Windows fallback if /kaggle path passed)
     if args.output_dir:
