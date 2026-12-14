@@ -585,7 +585,7 @@ def main() -> None:
     parser.add_argument("--summary-window-from", type=int, default=None, help="Lower bound epoch of the summary.json window mean")
     parser.add_argument("--dump-features", choices=["off", "final"], default=None, help="Dump L2-normalized cl/ce features at the final epoch")
     parser.add_argument("--eval-only-ep0", action="store_true", default=False, help="Build the model, skip training, evaluate once at epoch 0")
-    parser.add_argument("--proto", choices=["off", "p0"], default="off", help="Prototype plugin: p0 = original Prototype only")
+    parser.add_argument("--proto", choices=["off", "p0", "p0sym"], default="off", help="Prototype plugin: p0 = original, p0sym = symmetric (ep0 known bank init + host objective)")
     parser.add_argument("--recipe", choices=["auto", "r1", "r2", "hw", "m1", "m2", "c", "d"], default="auto", help="Named recipe from the spec")
     parser.add_argument("--proto-tail", action="store_true", default=False, help="Add tail-aware capacity regularization (L_cap) to --proto p0")
     parser.add_argument("--proto-ta", action="store_true", default=False, help="Enable Temporal Assignment Memory for the Prototype bank")

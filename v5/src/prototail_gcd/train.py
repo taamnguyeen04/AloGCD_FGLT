@@ -754,9 +754,12 @@ def main(allowed_baseline: str | None = None) -> None:
     )
     parser.add_argument(
         "--proto",
-        choices=["off", "p0"],
+        choices=["off", "p0", "p0sym"],
         default="off",
-        help="Prototype plugin: 'p0' ports the original Prototype only (no L_cap, no D1/D2, no PromotionStore)",
+        help=(
+            "Prototype plugin: 'p0' ports the original Prototype only; 'p0sym' = symmetric Prototype "
+            "(ep0 known bank init + host objective 0.35 CE + 0.65 self-distill, no global logits)"
+        ),
     )
     parser.add_argument(
         "--proto-tail",
@@ -911,9 +914,10 @@ def main(allowed_baseline: str | None = None) -> None:
     enable_novel = bool(arguments.enable_novel_pseudo)
     proto_mode = str(getattr(arguments, "proto", "off") or "off").lower()
     proto_tail = bool(getattr(arguments, "proto_tail", False))
-    if proto_mode not in ("off", "p0"):
+    if proto_mode not in ("off", "p0", "p0sym"):
         raise ValueError(f"Unsupported --proto {proto_mode!r}")
-    proto_on = proto_mode == "p0"
+    proto_on = proto_mode in ("p0", "p0sym")
+    proto_sym = proto_mode == "p0sym"
     if proto_on:
         # Prototype composes with every v4 recipe (off / m1_lpft / m2_gated /
         # m2_full / b_bia). It never turns on D1/D2 or promoted-sample
@@ -968,9 +972,9 @@ def main(allowed_baseline: str | None = None) -> None:
     method_settings = method_config.get("config", {})
     if not isinstance(method_settings, dict):
         raise ValueError("method.config must be a mapping")
-    if proto_mode == "p0":
+    if proto_on:
         # Paper Section 3.3/3.5 + Appendix B values. Recorded explicitly so a
-        # P0 run cannot silently inherit a different YAML value.
+        # P0 / P0sym run cannot silently inherit a different YAML value.
         method_settings.update(
             {
                 "num_slots": 3,
@@ -986,17 +990,18 @@ def main(allowed_baseline: str | None = None) -> None:
                 "temperature": 0.1,
                 "gate_bound_weight": 0.05,
                 "capacity_regularization_weight": 0.05 if proto_tail else 0.0,
+                "proto_sym": bool(proto_sym),
             }
         )
     if bool(getattr(arguments, "proto_ta", False)):
         # --proto-ta is meaningless without a prototype bank to stabilize.
-        if str(getattr(arguments, "proto", "off")) != "p0":
-            raise ValueError("--proto-ta requires --proto p0")
+        if not proto_on:
+            raise ValueError("--proto-ta requires --proto p0/p0sym")
         method_settings["proto_ta"] = True
         method_settings["proto_ta_rho"] = float(arguments.proto_ta_rho)
     if bool(getattr(arguments, "proto_ca", False)):
-        if str(getattr(arguments, "proto", "off")) != "p0":
-            raise ValueError("--proto-ca requires --proto p0")
+        if not proto_on:
+            raise ValueError("--proto-ca requires --proto p0/p0sym")
         method_settings["proto_ca"] = True
         method_settings["proto_ca_warmup"] = int(arguments.proto_ca_warmup)
         method_settings["proto_ca_ramp"] = int(arguments.proto_ca_ramp)
@@ -1249,12 +1254,12 @@ def main(allowed_baseline: str | None = None) -> None:
     context["kmeans_n_init"] = arguments.kmeans_n_init
     context["kmeans_max_iter"] = arguments.kmeans_max_iter
     context["known_frequency_mapping"] = arguments.known_frequency_mapping
+    context["baseline_student_temp"] = float(baseline_config.get("student_temp", 0.1))
+    context["baseline_supervised_weight"] = float(baseline_config.get("supervised_weight", 0.35))
+    context["baseline_distribution_loss_weight"] = float(baseline_config.get("distribution_loss_weight", 1.0))
+    context["baseline_distribution_power"] = float(baseline_config.get("distribution_power", 1.1))
     if v3_spec is not None:
         context["v3_spec"] = v3_spec
-        context["baseline_student_temp"] = float(baseline_config.get("student_temp", 0.1))
-        context["baseline_supervised_weight"] = float(baseline_config.get("supervised_weight", 0.35))
-        context["baseline_distribution_loss_weight"] = float(baseline_config.get("distribution_loss_weight", 1.0))
-        context["baseline_distribution_power"] = float(baseline_config.get("distribution_power", 1.1))
     if v4_spec is not None:
         context["v4_spec"] = v4_spec
         context["v4_head_warmup_epochs"] = v4_head_warm
@@ -1360,10 +1365,15 @@ def main(allowed_baseline: str | None = None) -> None:
     print(f"  [5] Pseudo-Labeling (D1): {'ACTIVE (known classes)' if enable_pseudo else 'DISABLED'}")
     print(f"  [6] Pseudo-Labeling (D2): {'ACTIVE (novel classes)' if (enable_pseudo and enable_novel) else 'DISABLED'}")
     print(f"  [7] Momentum Teacher:     {'ACTIVE (m0=0.996)' if teacher is not None else 'DISABLED'}")
-    if proto_mode == "p0":
+    if proto_on:
         print("=" * 68)
+        proto_desc = (
+            "p0sym: symmetric Prototype (ep0 known bank init + host objective 0.35 CE + 0.65 self-distill, no global logits)"
+            if proto_sym
+            else "p0: original Prototype only"
+        )
         print(
-            f"[PROTO MODE] p0: original Prototype only | L_cap={'ON' if proto_tail else 'OFF'} | "
+            f"[PROTO MODE] {proto_desc} | L_cap={'ON' if proto_tail else 'OFF'} | "
             f"D1/D2=OFF | PromotionStore=OFF | promoted-sample supervision=OFF"
         )
         print(
@@ -1735,7 +1745,11 @@ def main(allowed_baseline: str | None = None) -> None:
                     if schedule_auditor is not None:
                         schedule_auditor._emit("audit_consensus", epoch + 1, cons_summary)
                     t_sel += time.monotonic() - t0_s
-            if schedule_spec is not None and method is not None and dist_loader is not None:
+            if epoch == 0 and proto_sym:
+                if method is None or dist_loader is None:
+                    raise RuntimeError("--proto p0sym requires ProtoTail plugin and distribution loader for ep0 known bank init")
+                init_known_prototypes(model, baseline, method, dist_loader, device, known_class_count, tag="ep0_init")
+            elif schedule_spec is not None and method is not None and dist_loader is not None:
                 if epoch == 0 and schedule_spec.proto_known_init_ep0:
                     init_known_prototypes(model, baseline, method, dist_loader, device, known_class_count, tag="ep1_init")
                 elif schedule_spec.proto_known_refresh_epoch is not None and epoch == schedule_spec.proto_known_refresh_epoch:
@@ -2063,6 +2077,7 @@ def main(allowed_baseline: str | None = None) -> None:
         "checkpoint_best_test": str(best_checkpoint_path.name),
     }
     summary_data["proto_mode"] = proto_mode
+    summary_data["proto_sym"] = bool(proto_sym)
     summary_data["method_applied"] = method is not None
     summary_data["proto_read_only"] = bool(proto_read_only)
     summary_data["proto_detach_logits"] = bool(proto_detach_logits)

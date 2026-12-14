@@ -162,6 +162,80 @@ def test_engine_skips_optimizers_without_grads():
     assert "param.grad is not None" in engine_src
 
 
+def test_p0sym_uses_host_objective_no_global_logits_and_keeps_backbone_grad():
+    from prototail_gcd.baselines.simgcd.components import DistillLoss
+
+    model, plugin = _attach(read_only=False, proto_sym=True)
+    n, views = 4, 2
+    raw_patch = torch.randn(views * n, 9, FEAT)
+    raw_ce = torch.randn(views * n, FEAT)
+    raw_cl = torch.randn(views * n, FEAT)
+    patch_tokens = model.contrastive_backbone(raw_patch)
+    cl_feat = model.contrastive_backbone(raw_cl)
+    ce_feat = model.classification_backbone(raw_ce)
+    logits = model.classification_head(ce_feat)
+    out = ModelOutput(branches={
+        "classification": BranchOutput(global_features=ce_feat, logits=logits),
+        "contrastive": BranchOutput(global_features=cl_feat, patch_tokens=patch_tokens),
+    })
+    criterion = DistillLoss(
+        warmup_epochs=30,
+        total_epochs=100,
+        num_views=views,
+        warmup_temperature=0.07,
+        teacher_temperature=0.04,
+        student_temperature=0.1,
+    )
+    context = {
+        "epoch": 0,
+        "estimated_frequencies": torch.ones(CLASSES),
+        "cluster_criterion": criterion,
+        "baseline_student_temp": 0.1,
+        "baseline_supervised_weight": 0.35,
+        "baseline_distribution_loss_weight": 1.0,
+        "baseline_distribution_power": 1.1,
+    }
+    out = plugin.augment_output(out, context)
+    batch = TrainingBatch(
+        views=(torch.zeros(n, 3, 4, 4),) * views,
+        known_targets=torch.tensor([0, 1, -1, -1]),
+        labeled_mask=torch.tensor([True, True, False, False]),
+        sample_ids=torch.arange(n),
+    )
+    losses = plugin.compute_losses(out, batch, context)
+    expected = (
+        0.65 * (losses["part_distill"] + 1.0 * losses["part_dist_reg"])
+        + 0.35 * losses["part_sup_ce"]
+    )
+    assert torch.allclose(losses["part_classification"], expected, atol=1e-5)
+
+    model.zero_grad(set_to_none=True)
+    losses["total"].backward()
+
+    def norm(params):
+        return sum(float(p.grad.norm()) for p in params if p.grad is not None)
+
+    # No global logits in loss -> zero grad into classification head/backbone.
+    assert norm(model.classification_backbone.parameters()) == 0.0
+    assert norm(model.classification_head.parameters()) == 0.0
+    # Keeps gradient into contrastive backbone and plugin parts.
+    assert norm(model.contrastive_backbone.parameters()) > 0.0
+    assert norm(plugin.components.parts.parameters()) > 0.0
+
+
+def test_p0sym_cli_and_launcher():
+    text = (SRC / "prototail_gcd" / "train.py").read_text(encoding="utf-8")
+    assert '"p0sym"' in text
+    runner = (ROOT / "v5" / "kaggle_train.py").read_text(encoding="utf-8")
+    assert '"p0sym"' in runner
+    wave = _load("v6_wave_sym", ROOT / "tools" / "kaggle_wave1.py")
+    assert wave.EXP_SPECS["m2-p0sym-pr"][0] == [
+        "--recipe", "m2", "--proto", "p0sym", "--paired-rng"
+    ]
+    assert wave._slug_ok("pt-m2-p0sym-pr-in100-s0-v6")
+    assert wave._slug_ok("pt-m1-p0sym-pr-in100-s0-v6")
+
+
 # ---------------------------------------------------------------- paired RNG
 def test_reseed_epoch_is_deterministic_and_epoch_dependent():
     reseed_epoch(0, 3)

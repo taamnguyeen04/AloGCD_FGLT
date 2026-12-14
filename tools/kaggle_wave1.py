@@ -530,6 +530,14 @@ EXP_SPECS: dict[str, tuple[list[str], str]] = {
         ["--recipe", "m2", "--proto", "p0", "--proto-detach-patch", "--paired-rng"],
         "v6 diagnostic: M2 + P0 with detached patch tokens (keep global-logit gradient), paired RNG",
     ),
+    "m2-p0sym-pr": (
+        ["--recipe", "m2", "--proto", "p0sym", "--paired-rng"],
+        "v6: M2 + P0sym (ep0 known bank init + host 0.35 CE + 0.65 self-distill, no global logits), paired RNG",
+    ),
+    "m1-p0sym-pr": (
+        ["--recipe", "m1", "--proto", "p0sym", "--paired-rng"],
+        "v6: M1 + P0sym (ep0 known bank init + host 0.35 CE + 0.65 self-distill, no global logits), paired RNG",
+    ),
 }
 
 EXP_ALIASES = {

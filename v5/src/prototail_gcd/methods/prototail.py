@@ -433,13 +433,17 @@ class ProtoTailPlugin:
         v3_spec = context.get("v3_spec")
         epoch = int(context["epoch"])
 
-        if v3_spec is not None and v3_spec.use_part_unlabeled_distill:
-            # Fix 1 (root fix): train part_scores across ALL views with BaCon's exact
-            # classification objective (0 new hyperparameters):
+        use_sym_loss = bool(self.config.get("proto_sym", False)) or bool(
+            v3_spec is not None and v3_spec.use_part_unlabeled_distill
+        )
+        if use_sym_loss:
+            # Symmetric Prototype (p0sym) / v3 root fix: train part_scores across
+            # ALL views with BaCon's exact classification objective:
             #   (1 - sup_w) * (DistillLoss(part_scores, part_scores.detach())
             #                  + dist_w * distribution_regularizer(part_scores, freq))
             #   + sup_w * CE(part_scores_sup / student_temp, labels_sup)
-            # No global_logits shortcut and no 45%-New head teacher poisoning.
+            # No global_logits in the loss; gradient flows to contrastive backbone
+            # via patch_tokens and to part/gate parameters.
             from prototail_gcd.baselines.bacon.losses import distribution_regularizer
 
             view_count = logits.shape[0] // batch_size
@@ -451,10 +455,10 @@ class ProtoTailPlugin:
             dist_power = float(context.get("baseline_distribution_power", 1.1))
 
             # In E3 (cluster_pseudo_enabled, NO D1), batch.labeled_mask holds original known GT
-            # plus high-consensus novel clusters; in E2 it equals original_labeled_mask.
+            # plus high-consensus novel clusters; in p0sym / E2 it equals original_labeled_mask.
             sup_mask_1v = (
                 torch.as_tensor(batch.labeled_mask, device=logits.device).bool()
-                if v3_spec.cluster_pseudo_enabled
+                if (v3_spec is not None and v3_spec.cluster_pseudo_enabled)
                 else labeled
             )
             repeated_sup_mask = sup_mask_1v.repeat(view_count)
