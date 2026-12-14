@@ -308,9 +308,36 @@ def test_cli_and_runner_and_launcher_know_v7():
     assert 'cmd.append("--proto-detach-logits")' in runner and '"--grad-probe-epochs"' in runner
     wave = _load("v7_wave", ROOT / "tools" / "kaggle_wave1.py")
     runs = [r[0] for r in wave.BATCHES["8-v7-diag"]["runs"]]
-    assert runs == ["m2-snap-pr", "m2-p0-snap-pr", "m2-xce-pr", "m2-p0-dlogit-pr", "m2-oprior-pr"]
+    assert runs == ["m2-xce-pr", "m2-p0-dlogit-pr", "m2-p0-dpatch-pr", "m2-p0-late-pr", "m2-p0-snap-pr"]
+    for key in runs:
+        flags = wave.EXP_SPECS[key][0]
+        assert "--grad-probe-epochs" in flags and "--save-epochs" in flags, key
     for key, (flags, _desc) in wave.EXP_SPECS.items():
-        if key.startswith(("m2-snap", "m2-p0-snap", "m2-xce", "m2-p0-dlogit", "m2-oprior",
+        if key.startswith(("m2-snap", "m2-p0-snap", "m2-xce", "m2-p0-dlogit", "m2-oprior", "m2-osprior",
                            "m2-p0-dpatch", "m2-p0-late", "m2-p0-early")):
             assert "--paired-rng" in flags, key
             assert wave._slug_ok(f"pt-{key}-in100-s0-v7"), key
+
+
+def test_sampling_prior_matches_batch_composition():
+    # 2 known (labeled + unlabeled), 2 novel (unlabeled only)
+    y = np.array([0] * 6 + [1] * 2 + [0] * 4 + [1] * 4 + [2] * 8 + [3] * 2)
+    labeled = np.array([True] * 8 + [False] * 18)
+    prior = v7_diag.sampling_prior(y, labeled, 4, 2, power=1.1)
+    target = prior.double().pow(1.1)
+    target = target / target.sum()
+    # batch = 0.5 * labeled share + 0.5 * unlabeled share
+    expected = np.array([0.5 * 6 / 8 + 0.5 * 4 / 18, 0.5 * 2 / 8 + 0.5 * 4 / 18, 0.5 * 8 / 18, 0.5 * 2 / 18])
+    assert np.allclose(target.numpy(), expected, atol=1e-6)
+    assert float(target[:2].sum()) > 0.5  # the batch over-represents Known vs the dataset (16/26)
+
+
+def test_oracle_sampling_mode_in_before_epoch():
+    model, cfg = _model()
+    adapter = BaConAdapter()
+    loader = [(torch.randn(6, 3, PATCHES), torch.tensor([0, 1, 2, 0, 1, 2]), torch.arange(6),
+               torch.tensor([True, True, True, False, False, False]))]
+    ctx = {"distribution_loader": loader, "num_classes": CLASSES, "num_known_classes": KNOWN,
+           "class_counts": (2, 2, 2, 0, 0, 0), "prior_mode": "oracle_sampling"}
+    out = adapter.before_epoch(model, 0, ctx, cfg)["estimated_frequencies"]
+    assert out.shape == (CLASSES,) and torch.all(out > 0)

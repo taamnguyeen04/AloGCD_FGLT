@@ -9,7 +9,9 @@ estimator, so it is the exact formula the run used):
   * Known override = labeled counts (what the code does) vs true counts;
   * novel profile flatness (max/min) vs the TRUE novel profile;
   * Known share of the prior target f^1.1 vs the Known share of a training
-    batch (50 % labeled + 50 % unlabeled sampler) and of D_U.
+    batch (50 % labeled + 50 % unlabeled sampler) and of D_U;
+  * two oracles kept apart: prior_truth = DATASET counts, prior_sampling =
+    the BATCH composition the regulariser actually averages over.
 
 Part B - SoftCon composition: simulate training batches with the 50/50
 sampler, compute SoftCon's soft targets (softmax(logits/0.1 - 0.5 log p)),
@@ -145,6 +147,9 @@ def main() -> None:
         est_t1 = repo_estimate(logits, y, labeled, num_classes, num_known, 1.0)
         est_t01 = repo_estimate(logits, y, labeled, num_classes, num_known, 0.1)
         truth = np.concatenate([counts[:num_known], np.sort(counts[num_known:])[::-1]])
+        from prototail_gcd.v7_diag import sampling_prior
+
+        sampling = sampling_prior(y, labeled, num_classes, num_known, power=args.power).numpy().astype(np.float64)
         unl = ~labeled
         batch_known_share = 50.0 + 50.0 * float(np.mean(y[unl] < num_known))
         du_known_share = 100.0 * float(np.mean(y[unl] < num_known))
@@ -155,11 +160,13 @@ def main() -> None:
             "prior_code_T1": profile(est_t1, num_known, args.power),
             "prior_T0.1": profile(est_t01, num_known, args.power),
             "prior_truth": profile(truth, num_known, args.power),
+            "prior_sampling": profile(sampling, num_known, args.power),
             "batch_known_share_pct": round(batch_known_share, 2),
             "du_known_share_pct": round(du_known_share, 2),
             "model_known_mass_on_batch_pct": round(100.0 * float(model_known_mass), 2),
             "softcon_code_prior": softcon_composition(logits, y, labeled, est_t1, num_known, batches=args.batches),
             "softcon_true_prior": softcon_composition(logits, y, labeled, truth, num_known, batches=args.batches),
+            "softcon_sampling_prior": softcon_composition(logits, y, labeled, sampling, num_known, batches=args.batches),
         }
         if "estimated_frequencies" in d:
             entry["prior_used_in_run(snapshot)"] = profile(d["estimated_frequencies"], num_known, args.power)
@@ -172,13 +179,13 @@ def main() -> None:
                   "",
                   "| prior | Known share of target | Novel max/min | Known max/min | Novel median | Known total | Novel total |",
                   "|---|---|---|---|---|---|---|"]
-        for name in ("prior_code_T1", "prior_T0.1", "prior_truth") + (("prior_used_in_run(snapshot)",) if "prior_used_in_run(snapshot)" in entry else ()):
+        for name in ("prior_code_T1", "prior_T0.1", "prior_truth", "prior_sampling") + (("prior_used_in_run(snapshot)",) if "prior_used_in_run(snapshot)" in entry else ()):
             pr = entry[name]
             lines.append(f"| {name} | {pr['known_share_of_target_pct']}% | {pr['novel_max_over_min']} | {pr['known_max_over_min']} | "
                          f"{pr['novel_median']} | {pr['known_total']} | {pr['novel_total']} |")
         lines += ["", "| SoftCon positive mass | same class % | Novel<->Known % | other wrong % | keep rate unl-Novel % | keep rate unl-Known % |",
                   "|---|---|---|---|---|---|"]
-        for name in ("softcon_code_prior", "softcon_true_prior"):
+        for name in ("softcon_code_prior", "softcon_true_prior", "softcon_sampling_prior"):
             sc = entry[name]
             lines.append(f"| {name} | {sc['same_class']} | {sc['novel_known_pairs']} | {sc['other_wrong']} | "
                          f"{sc['keep_rate_unl_novel_pct']} | {sc['keep_rate_unl_known_pct']} |")

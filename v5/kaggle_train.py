@@ -602,7 +602,7 @@ def main() -> None:
     parser.add_argument("--proto-loss-start-epoch", type=int, default=None)
     parser.add_argument("--proto-loss-end-epoch", type=int, default=None)
     parser.add_argument("--extra-ce-weight", type=float, default=None)
-    parser.add_argument("--prior-mode", choices=("estimated", "oracle"), default=None)
+    parser.add_argument("--prior-mode", choices=("estimated", "oracle", "oracle_sampling"), default=None)
     parser.add_argument("--save-epochs", type=str, default=None)
     parser.add_argument("--grad-probe-epochs", type=str, default=None)
     parser.add_argument(

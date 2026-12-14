@@ -433,27 +433,29 @@ BATCHES: dict[str, dict[str, object]] = {
     # paired with the host (same seed, --paired-rng).
     # ------------------------------------------------------------------
     "8-v7-diag": {
-        "title": "v7 Diag - ImageNet-100-LT seed 0: CE dosage (H1), patch path (H2), prior (H3), snapshots",
+        "title": "v7 Diag - ImageNet-100-LT seed 0: attribution of P0's harm (2x2 paths + timing)",
         "runs": [
-            ("m2-snap-pr", "in100", 0, "v7"),
-            ("m2-p0-snap-pr", "in100", 0, "v7"),
             ("m2-xce-pr", "in100", 0, "v7"),
             ("m2-p0-dlogit-pr", "in100", 0, "v7"),
-            ("m2-oprior-pr", "in100", 0, "v7"),
+            ("m2-p0-dpatch-pr", "in100", 0, "v7"),
+            ("m2-p0-late-pr", "in100", 0, "v7"),
+            ("m2-p0-snap-pr", "in100", 0, "v7"),
         ],
         "gate": (
-            "Compare every run with m2-snap-pr (and m2-pr v6 for noise): Global KM window, Novel, U-Few, "
-            "Nov->Kn leak, ActiveNovCols, ep6 rank/cos0. Decision table in ProtoTail_v7 md section 5."
+            "Reference = v6 m2-pr / m2-p0-pr / m2-p0-ro-pr (same seed, paired RNG). m2-p0-snap-pr gives the P0 "
+            "gradient probe (real gradient ratio fused CE vs BaCon sup CE) and the same-seed noise. "
+            "Decision table: ProtoTail_v7 md section 5."
         ),
     },
     "9-v7-followup": {
-        "title": "v7 Follow-up - only after 8-v7-diag is read",
+        "title": "v7 Follow-up - only the rows the 8-v7-diag table points to",
         "runs": [
-            ("m2-p0-dpatch-pr", "in100", 0, "v7"),
-            ("m2-p0-late-pr", "in100", 0, "v7"),
             ("m2-p0-early-pr", "in100", 0, "v7"),
+            ("m2-snap-pr", "in100", 0, "v7"),
+            ("m2-osprior-pr", "in100", 0, "v7"),
+            ("m2-oprior-pr", "in100", 0, "v7"),
         ],
-        "gate": "Launch only the rows that the 8-v7-diag decision table points to.",
+        "gate": "early-only = sufficiency of the early phase; priors only after O2 offline says the prior is worth a run.",
     },
     "7-v6-seeds": {
         "title": "v6 Seeds - only if 6-v6-decide shows a variant >= host + 0.5 pp",
@@ -563,27 +565,32 @@ EXP_SPECS: dict[str, tuple[list[str], str]] = {
     ),
     "m2-p0-dlogit-pr": (
         ["--recipe", "m2", "--proto", "p0", "--proto-detach-logits", "--paired-rng",
-         "--save-epochs", "5,6,10,100", "--grad-probe-epochs", "1,5,6,7,10,20,50,100"],
+         "--save-epochs", "5,6,7,10,20,50,100", "--grad-probe-epochs", "1,3,5,6,7,8,10,12,15,20,30,50,80,100"],
         "v7 H2: P0 with detached global logits (only the patch-token path reaches the host)",
     ),
     "m2-oprior-pr": (
         ["--recipe", "m2", "--paired-rng", "--prior-mode", "oracle", "--save-epochs", "10,100",
          "--grad-probe-epochs", "1,6,10,50,100"],
-        "v7 H3 DIAGNOSTIC: host with the TRUE class prior (upper bound; never a paper number)",
+        "v7 H3 DIAGNOSTIC: host with the true DATASET class counts as prior (never a paper number)",
+    ),
+    "m2-osprior-pr": (
+        ["--recipe", "m2", "--paired-rng", "--prior-mode", "oracle_sampling", "--save-epochs", "10,100",
+         "--grad-probe-epochs", "1,6,10,50,100"],
+        "v7 H3 DIAGNOSTIC: host with the true BATCH composition (50/50 sampler) as prior",
     ),
     "m2-p0-dpatch-pr": (
         ["--recipe", "m2", "--proto", "p0", "--proto-detach-patch", "--paired-rng",
-         "--grad-probe-epochs", "1,5,6,7,10,20,50,100"],
+         "--save-epochs", "5,6,7,10,20,50,100", "--grad-probe-epochs", "1,3,5,6,7,8,10,12,15,20,30,50,80,100"],
         "v7: P0 with detached patch tokens (only the global-logit path reaches the host)",
     ),
     "m2-p0-late-pr": (
         ["--recipe", "m2", "--proto", "p0", "--proto-loss-start-epoch", "21", "--paired-rng",
-         "--grad-probe-epochs", "1,6,10,20,21,22,25,30,50,100"],
+         "--save-epochs", "5,6,10,20,21,25,50,100", "--grad-probe-epochs", "1,5,6,10,20,21,22,25,30,50,100"],
         "v7: P0 loss OFF until ep20 (plugin joins after the unfreeze transient)",
     ),
     "m2-p0-early-pr": (
         ["--recipe", "m2", "--proto", "p0", "--proto-loss-end-epoch", "10", "--paired-rng",
-         "--grad-probe-epochs", "1,5,6,7,10,11,20,50,100"],
+         "--save-epochs", "5,6,7,10,20,50,100", "--grad-probe-epochs", "1,5,6,7,10,11,20,50,100"],
         "v7: P0 loss ON only ep1-10, then zero (pure lock-in test: read Global KM)",
     ),
 }

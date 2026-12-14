@@ -106,6 +106,27 @@ def oracle_prior(class_counts: Sequence[int], num_known: int, *, device: Any = N
     return torch.as_tensor(out, dtype=torch.float32, device=device)
 
 
+def sampling_prior(targets, labeled, num_classes: int, num_known: int, *, power: float = 1.1,
+                   device: Any = None) -> torch.Tensor:
+    """Expected per-class share of a TRAINING BATCH under the 50/50 sampler
+    (labeled weight 1, unlabeled weight |D_L|/|D_U|), returned so that
+    BaCon's target f**power is exactly that batch composition.
+
+    Differs from oracle_prior (dataset counts): the sampler over-represents
+    labeled Known images, so the batch is ~67% Known on ImageNet-100-LT while
+    the dataset is ~52% Known. DIAGNOSTIC ONLY (uses unlabeled ground truth).
+    """
+    y = np.asarray(targets).reshape(-1).astype(np.int64)
+    lab = np.asarray(labeled).reshape(-1).astype(bool)
+    n_l = np.bincount(y[lab], minlength=num_classes)[:num_classes].astype(np.float64)
+    n_u = np.bincount(y[~lab], minlength=num_classes)[:num_classes].astype(np.float64)
+    comp = 0.5 * n_l / max(1.0, n_l.sum()) + 0.5 * n_u / max(1.0, n_u.sum())
+    freq = np.power(np.clip(comp, 1e-12, None), 1.0 / float(power)) * float(y.size)
+    known = freq[:num_known]
+    novel = np.sort(freq[num_known:])[::-1]
+    return torch.as_tensor(np.concatenate([known, novel]).clip(min=1e-6), dtype=torch.float32, device=device)
+
+
 def prior_summary(frequencies: torch.Tensor, num_known: int, power: float = 1.1) -> str:
     f = torch.as_tensor(frequencies, dtype=torch.float64).detach().cpu().clamp_min(1e-12)
     known, novel = f[:num_known], f[num_known:]

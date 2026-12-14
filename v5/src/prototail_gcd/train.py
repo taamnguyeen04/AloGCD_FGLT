@@ -815,8 +815,8 @@ def main(allowed_baseline: str | None = None) -> None:
                         help="v7: plugin loss is zero AFTER this epoch (1-based, inclusive last ON epoch)")
     parser.add_argument("--extra-ce-weight", type=float, default=0.0,
                         help="v7 xce control: add W * CE(view-1 global logits / 0.1) on ORIGINAL labeled samples (no plugin)")
-    parser.add_argument("--prior-mode", choices=("estimated", "oracle"), default="estimated",
-                        help="v7: BaCon distribution prior. 'oracle' = true train counts (DIAGNOSTIC upper bound only)")
+    parser.add_argument("--prior-mode", choices=("estimated", "oracle", "oracle_sampling"), default="estimated",
+                        help="v7: BaCon distribution prior. 'oracle' = true DATASET counts; 'oracle_sampling' = true BATCH composition under the 50/50 sampler (both DIAGNOSTIC only)")
     parser.add_argument("--save-epochs", type=str, default=None,
                         help="v7: comma list / ranges of 1-based epochs to save a small snapshot (non-trunk weights)")
     parser.add_argument("--grad-probe-epochs", type=str, default=None,

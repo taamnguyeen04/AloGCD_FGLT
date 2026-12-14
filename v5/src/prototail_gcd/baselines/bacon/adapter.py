@@ -659,6 +659,21 @@ class BaConAdapter:
                 int(context["num_known_classes"]),
                 device=frequencies.device,
             )
+        elif prior_mode == "oracle_sampling":
+            # v7 DIAGNOSTIC ONLY: the composition of a training batch under
+            # the 50/50 sampler (what the regulariser actually sees).
+            from prototail_gcd.v7_diag import sampling_prior
+
+            if estimation_mode != "parametric_hungarian":
+                raise RuntimeError("--prior-mode oracle_sampling needs frequency_estimation_mode=parametric_hungarian")
+            frequencies = sampling_prior(
+                targets,
+                labeled,
+                int(context["num_classes"]),
+                int(context["num_known_classes"]),
+                power=float(config.get("distribution_power", 1.1)),
+                device=frequencies.device,
+            )
         elif prior_mode != "estimated":
             raise ValueError(f"Unsupported prior_mode: {prior_mode}")
         try:
