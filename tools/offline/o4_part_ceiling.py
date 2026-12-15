@@ -63,10 +63,10 @@ def cache_tokens(args) -> None:
         loader = run.dataset.evaluation_loaders[loader_name]
         n = len(loader.dataset)
         tok_mm = None
-        cls_all, y_all, lab_all = [], [], []
+        cls_all, y_all, lab_all, sid_all = [], [], [], []
         i0, t0 = 0, time.time()
         for batch in loader:
-            images, y, _sid, labeled = _unpack(batch)
+            images, y, sid, labeled = _unpack(batch)
             with torch.autocast("cuda", dtype=torch.float16, enabled=device.type == "cuda"):
                 tokens = forward_frozen_trunk(backbone, images.to(device), finetune_from_block=ft)
                 cls, patches = forward_from_tokens(backbone, tokens, finetune_from_block=ft)
@@ -82,12 +82,31 @@ def cache_tokens(args) -> None:
             tok_mm[i0:i0 + b] = pooled.cpu().numpy().astype(np.float16)
             cls_all.append(F.normalize(cls.float(), dim=-1).cpu().numpy())
             y_all.append(y)
+            sid_all.append(sid)
             lab_all.append(labeled if split == "train" else np.zeros_like(y, dtype=bool))
             i0 += b
         tok_mm.flush()
+        y_arr = np.concatenate(y_all).astype(np.int64)
+        lab_arr = np.concatenate(lab_all).astype(bool)
+        sid_arr = np.concatenate(sid_all).astype(np.int64)
+        if split == "train" and np.any(y_arr < 0):
+            base_ds = getattr(loader.dataset, "base_dataset", None)
+            base_targets = getattr(base_ds, "targets", None)
+            if base_targets is not None:
+                y_arr = np.asarray([int(base_targets[int(s)]) for s in sid_arr], dtype=np.int64)
+            else:
+                unl_loader = run.dataset.evaluation_loaders.get("unlabeled_train")
+                if unl_loader is not None:
+                    sid_to_y = {}
+                    for ub in unl_loader:
+                        _uimg, uy, usid, _ulab = _unpack(ub)
+                        for s_i, y_i in zip(usid.tolist(), uy.tolist()):
+                            sid_to_y[int(s_i)] = int(y_i)
+                    for idx in np.flatnonzero(y_arr < 0):
+                        y_arr[idx] = sid_to_y[int(sid_arr[idx])]
         np.save(args.out / f"{split}_cls.npy", np.concatenate(cls_all).astype(np.float32))
-        np.save(args.out / f"{split}_y.npy", np.concatenate(y_all).astype(np.int64))
-        np.save(args.out / f"{split}_labeled.npy", np.concatenate(lab_all).astype(bool))
+        np.save(args.out / f"{split}_y.npy", y_arr)
+        np.save(args.out / f"{split}_labeled.npy", lab_arr)
         print(f"[cache] {split}: {i0} images in {time.time() - t0:.0f}s", flush=True)
     (args.out / "meta.json").write_text(json.dumps(meta, indent=2), encoding="utf-8")
 
@@ -134,7 +153,7 @@ def _targets(regime: str, y: np.ndarray, labeled: np.ndarray, cls: np.ndarray, n
         np.add.at(conf, (clusters[labeled], y[labeled]), 1)
         rows, cols = linear_sum_assignment(conf.max() - conf)
         mapping = dict(zip(rows.tolist(), cols.tolist()))
-        pseudo = np.asarray([mapping.get(int(c), int(c)) for c in clusters])
+        pseudo = np.asarray([mapping.get(int(c), int(c)) for c in clusters], dtype=np.int64)
         pseudo[labeled] = y[labeled]
         return np.arange(y.size), pseudo
     raise ValueError(regime)
@@ -153,7 +172,7 @@ def train_head(head: PartHead, tokens: np.ndarray, idx: np.ndarray, targets: np.
         for start in range(0, idx.size, batch_size):
             sel = order[start:start + batch_size]
             tb = torch.from_numpy(tokens[np.sort(idx[sel])].astype(np.float32)).to(device)
-            yb = torch.from_numpy(targets[sel][np.argsort(idx[sel])]).to(device)
+            yb = torch.from_numpy(targets[sel][np.argsort(idx[sel])]).long().to(device)
             _, scores = head(tb)
             loss = F.cross_entropy(scores / 0.1, yb)
             opt.zero_grad(set_to_none=True)

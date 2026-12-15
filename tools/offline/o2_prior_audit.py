@@ -137,8 +137,23 @@ def main() -> None:
     for item in args.runs:
         tag, path = item.split("=", 1)
         d = load_npz(Path(path))
-        logits, y = d["logits"].astype(np.float64), d["y"].astype(np.int64)
+        logits, y = d["logits"].astype(np.float64), d["y"].astype(np.int64).copy()
         labeled = d["labeled"].astype(bool)
+        if np.any(y[~labeled] < 0):
+            dist_path = Path(path)
+            du_path = dist_path.with_name(dist_path.name.replace("_dist.npz", "_du.npz"))
+            if not du_path.is_file():
+                raise SystemExit(
+                    f"{tag}: unlabeled targets in {dist_path.name} are masked (-1) and sibling {du_path.name} was not found"
+                )
+            du = load_npz(du_path)
+            sid_to_y = dict(zip(du["sid"].astype(np.int64).tolist(), du["y"].astype(np.int64).tolist()))
+            unl_idx = np.flatnonzero(~labeled)
+            for idx in unl_idx:
+                sid = int(d["sid"][idx])
+                if sid not in sid_to_y:
+                    raise SystemExit(f"{tag}: sid {sid} missing in {du_path.name}")
+                y[idx] = sid_to_y[sid]
         num_known = int(d["num_known"])
         num_classes = logits.shape[1]
         counts = d["class_counts"].astype(np.float64)
