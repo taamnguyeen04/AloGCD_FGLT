@@ -230,3 +230,42 @@ def test_driver_plans_o8_after_o7(tmp_path, capsys):
     d.o8()
     out = capsys.readouterr().out
     assert out.count("o8_counterfactual.py") == 2 and "--o7-summary" in out
+
+
+def test_o9_runs_on_synthetic(tmp_path):
+    runs = _o7_synthetic(tmp_path)
+    o7 = tmp_path / "o7"
+    r = subprocess.run([sys.executable, str(OFF / "o7_sibling_geometry.py"), "--runs", *runs,
+                        "--ep0", str(tmp_path / "ep0_test.npz"), "--seeds", "0", "--n-perm", "20", "--out", str(o7)],
+                       capture_output=True, text=True, cwd=str(ROOT))
+    assert r.returncode == 0, r.stderr[-2000:]
+    rng = np.random.default_rng(1)
+    for tag in ("r0", "r1"):
+        d = dict(np.load(tmp_path / f"{tag}_test.npz"))
+        x, y = d["cl"], d["y"]
+        xt = x + 0.05 * rng.normal(size=x.shape) / np.sqrt(x.shape[1])
+        xt /= np.linalg.norm(xt, axis=1, keepdims=True)
+        lab = np.concatenate([np.zeros(len(y), bool), (y < int(d["num_known"])) & (rng.random(len(y)) < 0.5)])
+        np.savez(tmp_path / f"{tag}_dist.npz", cl=np.concatenate([x, xt]).astype(np.float32), y=np.concatenate([y, y]),
+                 sid=np.arange(2 * len(y)), labeled=lab, num_known=d["num_known"], class_counts=d["class_counts"],
+                 meta=np.array(json.dumps({})))
+    out = tmp_path / "o9"
+    r = subprocess.run([sys.executable, str(OFF / "o9_labelfree.py"), "--runs", "r0", "r1", "--feats", str(tmp_path),
+                        "--split", "test", "--o7-summary", str(o7 / "summary.json"), "--seeds", "0", "--out", str(out)],
+                       capture_output=True, text=True, cwd=str(ROOT))
+    assert r.returncode == 0, r.stderr[-2000:]
+    rep = json.loads((out / "summary.json").read_text())
+    for e in ("oracle_all_0.8", "km_0.8", "sskm_0.8", "km2x_0.8", "km3x_0.8", "knn_0.8", "km2x_level", "knn_level", "repel_0.5"):
+        assert e in rep["deltas_vs_base"], e
+    assert rep["info"]["r0"]["center_purity"]["km2x"] > 0.5
+    # GT reference compacts every class: achieved spreads shrink on both sides
+    t = rep["deltas_vs_base"]["oracle_all_0.6"]
+    assert t["spread_ratio_novel"] < 0.6 and t["spread_ratio_known"] < 0.6
+
+
+def test_driver_plans_o9_with_dist(tmp_path, capsys):
+    m = _manifest(tmp_path)
+    d = drv.Driver(m, dry_run=True, force=False, attention=False)
+    d.o9()
+    out = capsys.readouterr().out
+    assert out.count("o9_labelfree.py") == 2 and "--feats" in out and "--o7-summary" in out
