@@ -31,7 +31,7 @@ from pathlib import Path
 from typing import Any
 
 HERE = Path(__file__).resolve().parent
-STEPS = ("check", "o0", "o1", "o2", "o3", "o4", "o5", "o6", "bundle")
+STEPS = ("check", "o0", "o1", "o2", "o3", "o4", "o5", "o6", "o7", "bundle")
 
 
 class Driver:
@@ -335,6 +335,28 @@ class Driver:
                 continue
             self.run("o6", item["name"], self.py("o6_consistency.py") + ["--effects"] + effects
                      + ["--num-known", str(num_known), "--out", str(out)])
+
+    # --------------------------------------------------------------- O7
+    def o7(self) -> None:
+        cfg = self.m.get("o7")
+        if not cfg:
+            self.skip("o7", "all", "no 'o7' block in the manifest")
+            return
+        for split in cfg.get("splits", ["test"]):
+            out = self.out / "o7" / split
+            if not self.force and (out / "summary.json").exists():
+                self.skip("o7", split, "done")
+                continue
+            if not self.have("ep0", split):
+                self.skip("o7", split, f"ep0 has no {split} features")
+                continue
+            runs = [r for r in cfg["runs"] if self.have(r, split)]
+            if len(runs) < 3:
+                self.skip("o7", split, "fewer than three runs with features")
+                continue
+            self.run("o7", split, self.py("o7_sibling_geometry.py") + ["--runs"] + [f"{r}={self.npz(r, split)}" for r in runs]
+                     + ["--ep0", str(self.npz("ep0", split)), "--seeds", str(cfg.get("km_seeds", "0,1,2")),
+                        "--fragile-range", str(cfg.get("fragile_range", 30)), "--out", str(out)])
 
     # ------------------------------------------------------------ bundle
     def bundle(self) -> None:

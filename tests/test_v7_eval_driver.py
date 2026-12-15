@@ -142,3 +142,58 @@ def test_check_reads_epoch_and_writes_inventory(tmp_path):
     assert inv["K_dlogit"]["file"] == "MISSING"
     assert (Path(m["out_root"]) / "inventory.csv").exists()
     assert (Path(m["out_root"]) / "status_check.json").exists()
+
+
+def _o7_synthetic(tmp: Path) -> list[str]:
+    rng = np.random.default_rng(0)
+    C, K, D, per = 8, 4, 32, 40
+    centers = rng.normal(size=(C, D))
+    centers /= np.linalg.norm(centers, axis=1, keepdims=True)
+    centers[6] = centers[2] + 0.35 * rng.normal(size=D) / np.sqrt(D)
+    centers[6] /= np.linalg.norm(centers[6])
+    y = np.repeat(np.arange(C), per)
+    counts = np.array([50, 40, 30, 20, 60, 25, 6, 12])
+
+    def feats(sep_scale, wide0):
+        c = centers.copy()
+        c[6] = c[2] + sep_scale * (centers[6] - centers[2])
+        c[6] /= np.linalg.norm(c[6])
+        x = c[y] + 0.25 * rng.normal(size=(len(y), D)) / np.sqrt(D) * np.where(y == 0, wide0, 1.0)[:, None]
+        return (x / np.linalg.norm(x, axis=1, keepdims=True)).astype(np.float32)
+
+    def save(path, x, part):
+        arr = dict(cl=x, y=y, sid=np.arange(len(y)), num_known=np.array(K), class_counts=counts,
+                   meta=np.array(json.dumps({})))
+        if part:
+            arr["part_pooled"] = feats(3.0, 1.0)
+        np.savez(path, **arr)
+
+    save(tmp / "ep0_test.npz", feats(1.0, 1.0), False)
+    args = []
+    for i, (sc, w) in enumerate([(0.3, 3.0), (2.5, 1.0), (0.3, 3.0), (2.5, 1.0), (0.4, 2.5), (2.0, 1.0)]):
+        save(tmp / f"r{i}_test.npz", feats(sc, w), i % 2 == 0)
+        args.append(f"r{i}={tmp / f'r{i}_test.npz'}")
+    return args
+
+
+def test_o7_finds_the_planted_sibling_merge(tmp_path):
+    runs = _o7_synthetic(tmp_path)
+    out = tmp_path / "o7"
+    r = subprocess.run([sys.executable, str(OFF / "o7_sibling_geometry.py"), "--runs", *runs,
+                        "--ep0", str(tmp_path / "ep0_test.npz"), "--seeds", "0,1", "--n-perm", "50", "--out", str(out)],
+                       capture_output=True, text=True, cwd=str(ROOT))
+    assert r.returncode == 0, r.stderr[-2000:]
+    rep = json.loads((out / "summary.json").read_text())
+    assert rep["fragile"] == [6] and rep["siblings"]["6"] == 2
+    assert rep["merge_kinds_per_run_seed"].get("Novel-Known (ep0 sibling)", 0) > 0
+    assert rep["within_class"]["fragile"]["d"]["rho"] > 0.5
+    assert any("centroid distance" in v for v in rep["verdict"])
+    assert (out / "pairs.csv").exists() and (out / "merges.csv").exists() and (out / "orphans.csv").exists()
+
+
+def test_driver_plans_o7_per_split(tmp_path, capsys):
+    m = _manifest(tmp_path)
+    d = drv.Driver(m, dry_run=True, force=False, attention=False)
+    d.o7()
+    out = capsys.readouterr().out
+    assert out.count("o7_sibling_geometry.py") == 2 and "K_dlogit=" in out and "--ep0" in out

@@ -68,6 +68,10 @@
     {"name": "kaggle_all",   "ref": "K_dlogit", "runs": ["K_dlogit", "K_late21", "K_p0snap", "K_xce", "K_dpatch"], "epochs": [5, 6, 10, 20, 50, 100], "lock_epoch": 10}
   ],
 
+  "o7": {"runs": ["K_dlogit", "K_late21", "K_p0snap", "K_xce", "K_dpatch", "S_host_s0", "S_dlogit_s0old", "S_dpatch_s0old",
+                  "S_late30_s0old", "S_host_s1", "S_dlogit_s1"],
+         "splits": ["test", "du"], "km_seeds": "0,1,2", "fragile_range": 30},
+
   "o6_sets": [
     {"name": "head_path",  "effects": [["K_dpatch", "K_s0", "K_dpatch"], ["K_xce", "K_s0", "K_xce"], ["K_p0", "K_s0", "K_p0snap"], ["S_dpatch", "S_s0", "S_dpatch_s0old"]]},
     {"name": "patch_path", "effects": [["S_dlogit_s0", "S_s0", "S_dlogit_s0old"], ["S_dlogit_s1", "S_s1", "S_dlogit_s1"], ["K_dlogit", "K_s0_host", "K_dlogit"]]},
