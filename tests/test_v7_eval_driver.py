@@ -269,3 +269,128 @@ def test_driver_plans_o9_with_dist(tmp_path, capsys):
     d.o9()
     out = capsys.readouterr().out
     assert out.count("o9_labelfree.py") == 2 and "--feats" in out and "--o7-summary" in out
+
+
+# ------------------------------------------------------------------ O10
+def _strip_and_blob(seed: int = 0):
+    """One class A spread along a strip and cut into three fine clusters, a small compact class B next to the
+    first piece, and a far class C. Five fine clusters, three true classes."""
+    rng = np.random.default_rng(seed)
+    D = 8
+    base = np.zeros(D)
+    base[0] = 1.0
+
+    def pts(off1, off2, n, sigma=0.01):
+        x = np.tile(base, (n, 1))
+        x[:, 1] += off1
+        x[:, 2] += off2
+        x[:, 3:] += sigma * rng.normal(size=(n, D - 3))
+        x[:, 1:3] += sigma * rng.normal(size=(n, 2))
+        return x
+
+    a1 = rng.uniform(0.0, 0.3, size=300)
+    xa = pts(a1, 0.0, 300)
+    xb = pts(0.05, 0.17, 15)
+    xc = pts(0.15, -0.8, 100)
+    x = np.concatenate([xa, xb, xc])
+    x /= np.linalg.norm(x, axis=1, keepdims=True)
+    y = np.concatenate([np.zeros(300, int), np.ones(15, int), np.full(100, 2)])
+    fine = np.concatenate([np.minimum((a1 / 0.1).astype(int), 2), np.full(15, 3), np.full(100, 4)])
+    return x.astype(np.float32), y, fine
+
+
+def test_o10_size_agnostic_merges_keep_the_small_class():
+    import o10_tail_merge as o10
+
+    x, y, fine = _strip_and_blob()
+    g = o10.knn_graph(x, None, k=5)
+    out = {}
+    for crit in o10.CRITERIA:
+        grp = o10.merge_to(fine, x, 3, crit, g)["group"]
+        a_groups, b_groups = set(grp[y == 0]), set(grp[y == 1])
+        out[crit] = (len(a_groups) == 1 and len(b_groups) == 1 and not (a_groups & b_groups))
+    # knn, sep and centroid merge the three pieces of A and keep B; ward (K-means-like) swallows B
+    assert out["knn"] and out["sep"] and out["centroid"], out
+    assert not out["ward"], out
+    assert len(np.unique(o10.merge_to(fine, x, 3, "knn", g)["group"])) == 3
+
+
+def test_o10_anchors_take_known_and_leave_novel_free():
+    import o10_tail_merge as o10
+
+    rng = np.random.default_rng(0)
+    D = 16
+    cen = np.eye(D)[:3]
+    def draw(c, n):
+        v = cen[c] + 0.15 * rng.normal(size=(n, D)) / np.sqrt(D)
+        return v / np.linalg.norm(v, axis=1, keepdims=True)
+    xs = np.concatenate([draw(0, 60), draw(1, 60), draw(2, 60)]).astype(np.float32)
+    ys = np.repeat(np.arange(3), 60)
+    xl = np.concatenate([draw(0, 40), draw(1, 40)]).astype(np.float32)
+    yl = np.repeat(np.arange(2), 40)
+    fine = np.concatenate([np.repeat([0, 1], 30), np.repeat([2, 3], 30), np.repeat([4, 5], 30)])
+    g = o10.knn_graph(xs, xl, k=10)
+    for crit in o10.CRITERIA:
+        res = o10.merge_to(fine, xs, 3, crit, g, xl, yl)
+        assert not res["in_anchor"][ys == 2].any(), crit
+        assert (res["anchor_class"][ys < 2] == ys[ys < 2]).all(), crit
+        assert len(np.unique(res["group"])) == 3, crit
+
+
+def test_o10_runs_on_synthetic(tmp_path):
+    import o10_tail_merge as o10
+    from o7_sibling_geometry import kmeans_labels
+
+    runs = _o7_synthetic(tmp_path)
+    o7 = tmp_path / "o7"
+    r = subprocess.run([sys.executable, str(OFF / "o7_sibling_geometry.py"), "--runs", *runs,
+                        "--ep0", str(tmp_path / "ep0_test.npz"), "--seeds", "0", "--n-perm", "20", "--out", str(o7)],
+                       capture_output=True, text=True, cwd=str(ROOT))
+    assert r.returncode == 0, r.stderr[-2000:]
+    rng = np.random.default_rng(1)
+    d = dict(np.load(tmp_path / "r0_test.npz"))
+    x, y = d["cl"], d["y"]
+    xt = x + 0.05 * rng.normal(size=x.shape) / np.sqrt(x.shape[1])
+    xt /= np.linalg.norm(xt, axis=1, keepdims=True)
+    lab = (y < int(d["num_known"])) & (rng.random(len(y)) < 0.5)
+    np.savez(tmp_path / "r0_dist.npz", cl=xt.astype(np.float32), y=y, sid=np.arange(len(y)), labeled=lab,
+             num_known=d["num_known"], class_counts=d["class_counts"], meta=np.array(json.dumps({})))
+    out = tmp_path / "o10"
+    r = subprocess.run([sys.executable, str(OFF / "o10_tail_merge.py"), "--runs", "r0", "r1", "--feats", str(tmp_path),
+                        "--split", "test", "--o7-summary", str(o7 / "summary.json"), "--seeds", "0",
+                        "--ratios", "2,3", "--out", str(out)], capture_output=True, text=True, cwd=str(ROOT))
+    assert r.returncode == 0, r.stderr[-2000:]
+    rep = json.loads((out / "summary.json").read_text())
+    t = rep["deltas_vs_km"]
+    for m in ("sskm", "gmm", "oracle_r2", "oracle_r3", o10.MAIN, "free_knn_r3", "anch_ward_r2", "free_sep_r2"):
+        assert m in t, m
+    assert "anch_knn_r3" in t and "novel_in_anchor" in t["anch_knn_r3"] and t["anch_knn_r3"]["runs"] == 1
+    # any merge of a fine partition is bounded by its GT merge: retention <= 100% on the same runs
+    assert all(v.get("retention", 0) <= 1.0 + 1e-9 for k, v in t.items() if k.startswith(("anch_", "free_")))
+    assert rep["info"]["r1"]["n_labeled_train"] == 0 and rep["info"]["r0"]["n_labeled_train"] == int(lab.sum())
+    assert any(v.startswith(("PASS", "FAIL")) for v in rep["verdict"])
+    # the km baseline is the same K-means O1/O7-O9 use
+    import csv as _csv
+    rows = list(_csv.DictReader((out / "results.csv").open()))
+    km_r0 = float(next(x for x in rows if x["run"] == "r0" and x["method"] == "km")["all"])
+    from pt_offline_common import hungarian_map
+    pred = kmeans_labels(x, int(d["class_counts"].size), 0, 10)
+    mp = hungarian_map(y, pred)
+    assert abs(km_r0 - 100.0 * np.mean(np.asarray([mp[int(c)] for c in pred]) == y)) < 1e-2
+    # the GT merge of a finer partition is never below its own purity bound
+    orc = float(next(x for x in rows if x["run"] == "r0" and x["method"] == "oracle_r3")["all"])
+    assert orc >= km_r0 - 5.0
+    assert (out / "per_class_main_vs_km.csv").exists() and (out / "summary.md").read_text().startswith("# O10")
+
+
+def test_driver_plans_o10_and_falls_back_to_o9_runs(tmp_path, capsys):
+    m = _manifest(tmp_path)
+    d = drv.Driver(m, dry_run=True, force=False, attention=False)
+    d.o10()
+    out = capsys.readouterr().out
+    assert out.count("o10_tail_merge.py") == 2 and "--ratios" in out and "--o7-summary" in out
+    m.pop("o10")
+    d = drv.Driver(m, dry_run=True, force=False, attention=False)
+    d.o10()
+    out = capsys.readouterr().out
+    assert "using the o9 runs" in out and out.count("o10_tail_merge.py") == 2

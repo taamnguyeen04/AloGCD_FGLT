@@ -1,4 +1,4 @@
-"""One driver for the whole v7 offline evaluation (O0-O6 + result bundle).
+"""One driver for the whole v7 offline evaluation (O0-O10 + result bundle).
 
   python tools/offline/run_v7_eval.py --manifest tools/offline/manifest_v7.json --dry-run
   python tools/offline/run_v7_eval.py --manifest tools/offline/manifest_v7.json
@@ -31,7 +31,7 @@ from pathlib import Path
 from typing import Any
 
 HERE = Path(__file__).resolve().parent
-STEPS = ("check", "o0", "o1", "o2", "o3", "o4", "o5", "o6", "o7", "o8", "o9", "bundle")
+STEPS = ("check", "o0", "o1", "o2", "o3", "o4", "o5", "o6", "o7", "o8", "o9", "o10", "bundle")
 
 
 class Driver:
@@ -402,6 +402,33 @@ class Driver:
             self.run("o9", split, self.py("o9_labelfree.py") + ["--runs", *runs, "--feats", str(self.feats), "--split", split,
                                                                "--o7-summary", str(o7), "--seeds", str(cfg.get("km_seeds", "0,1")),
                                                                "--out", str(out)])
+
+    # -------------------------------------------------------------- O10
+    def o10(self) -> None:
+        cfg = self.m.get("o10")
+        if not cfg:
+            base = self.m.get("o9")
+            if not base:
+                self.skip("o10", "all", "no 'o10' (or 'o9') block in the manifest")
+                return
+            cfg = {"runs": base["runs"], "splits": base.get("splits", ["test"])}
+            print("[o10] no 'o10' block in the manifest: using the o9 runs and splits")
+        for split in cfg.get("splits", ["test"]):
+            out = self.out / "o10" / split
+            if not self.force and (out / "summary.json").exists():
+                self.skip("o10", split, "done")
+                continue
+            runs = [r for r in cfg["runs"] if self.have(r, split)]
+            if not runs:
+                self.skip("o10", split, "no run with features for this split")
+                continue
+            cmd = self.py("o10_tail_merge.py") + ["--runs", *runs, "--feats", str(self.feats), "--split", split,
+                                                  "--seeds", str(cfg.get("seeds", "0,1")),
+                                                  "--ratios", str(cfg.get("ratios", "2,3,5")), "--out", str(out)]
+            o7 = self.out / "o7" / split / "summary.json"
+            if self.dry or o7.exists():
+                cmd += ["--o7-summary", str(o7)]
+            self.run("o10", split, cmd)
 
     # ------------------------------------------------------------ bundle
     def bundle(self) -> None:
