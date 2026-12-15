@@ -672,6 +672,7 @@ class BaConAdapter:
                 int(context["num_classes"]),
                 int(context["num_known_classes"]),
                 power=float(config.get("distribution_power", 1.1)),
+                class_counts=context.get("class_counts"),
                 device=frequencies.device,
             )
         elif prior_mode != "estimated":

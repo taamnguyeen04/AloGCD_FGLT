@@ -335,9 +335,17 @@ def test_sampling_prior_matches_batch_composition():
 def test_oracle_sampling_mode_in_before_epoch():
     model, cfg = _model()
     adapter = BaConAdapter()
-    loader = [(torch.randn(6, 3, PATCHES), torch.tensor([0, 1, 2, 0, 1, 2]), torch.arange(6),
-               torch.tensor([True, True, True, False, False, False]))]
-    ctx = {"distribution_loader": loader, "num_classes": CLASSES, "num_known_classes": KNOWN,
-           "class_counts": (2, 2, 2, 0, 0, 0), "prior_mode": "oracle_sampling"}
-    out = adapter.before_epoch(model, 0, ctx, cfg)["estimated_frequencies"]
-    assert out.shape == (CLASSES,) and torch.all(out > 0)
+    # Real distribution_loader masks unlabeled targets to UNKNOWN_TARGET (-1).
+    y_true = torch.tensor([0, 1, 2, 0, 1, 3, 4, 4, 5])
+    labeled = torch.tensor([True, True, True, False, False, False, False, False, False])
+    y_masked = torch.where(labeled, y_true, torch.full_like(y_true, -1))
+    counts = (2, 2, 1, 1, 2, 1)
+    loader_masked = [(torch.randn(9, 3, PATCHES), y_masked, torch.arange(9), labeled)]
+    loader_unmasked = [(torch.randn(9, 3, PATCHES), y_true, torch.arange(9), labeled)]
+    ctx = {"distribution_loader": loader_masked, "num_classes": CLASSES, "num_known_classes": KNOWN,
+           "class_counts": counts, "prior_mode": "oracle_sampling"}
+    out_masked = adapter.before_epoch(model, 0, ctx, cfg)["estimated_frequencies"]
+    ctx_unmasked = {**ctx, "distribution_loader": loader_unmasked}
+    out_unmasked = adapter.before_epoch(model, 0, ctx_unmasked, cfg)["estimated_frequencies"]
+    assert out_masked.shape == (CLASSES,) and torch.all(out_masked > 0)
+    assert torch.allclose(out_masked, out_unmasked, atol=1e-6)

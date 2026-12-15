@@ -106,8 +106,16 @@ def oracle_prior(class_counts: Sequence[int], num_known: int, *, device: Any = N
     return torch.as_tensor(out, dtype=torch.float32, device=device)
 
 
-def sampling_prior(targets, labeled, num_classes: int, num_known: int, *, power: float = 1.1,
-                   device: Any = None) -> torch.Tensor:
+def sampling_prior(
+    targets,
+    labeled,
+    num_classes: int,
+    num_known: int,
+    *,
+    power: float = 1.1,
+    device: Any = None,
+    class_counts: Sequence[int] | None = None,
+) -> torch.Tensor:
     """Expected per-class share of a TRAINING BATCH under the 50/50 sampler
     (labeled weight 1, unlabeled weight |D_L|/|D_U|), returned so that
     BaCon's target f**power is exactly that batch composition.
@@ -115,11 +123,31 @@ def sampling_prior(targets, labeled, num_classes: int, num_known: int, *, power:
     Differs from oracle_prior (dataset counts): the sampler over-represents
     labeled Known images, so the batch is ~67% Known on ImageNet-100-LT while
     the dataset is ~52% Known. DIAGNOSTIC ONLY (uses unlabeled ground truth).
+
+    When ``targets`` comes from ``distribution_loader``, unlabeled entries are
+    masked to ``UNKNOWN_TARGET`` (-1). Passing ``class_counts`` (total train
+    counts per class) recovers ``n_u = class_counts - n_l`` exactly.
     """
     y = np.asarray(targets).reshape(-1).astype(np.int64)
     lab = np.asarray(labeled).reshape(-1).astype(bool)
+    if np.any(y[lab] < 0):
+        raise ValueError("labeled targets must be non-negative class IDs")
     n_l = np.bincount(y[lab], minlength=num_classes)[:num_classes].astype(np.float64)
-    n_u = np.bincount(y[~lab], minlength=num_classes)[:num_classes].astype(np.float64)
+    y_u = y[~lab]
+    if np.any(y_u < 0):
+        if class_counts is None:
+            raise ValueError(
+                "sampling_prior requires class_counts when unlabeled targets are masked (< 0)"
+            )
+        total = np.asarray(class_counts, dtype=np.float64).reshape(-1)
+        if total.size < num_classes:
+            raise ValueError("class_counts must cover all num_classes")
+        total = total[:num_classes]
+        if np.any(total < n_l):
+            raise ValueError("class_counts cannot be smaller than labeled counts")
+        n_u = total - n_l
+    else:
+        n_u = np.bincount(y_u, minlength=num_classes)[:num_classes].astype(np.float64)
     comp = 0.5 * n_l / max(1.0, n_l.sum()) + 0.5 * n_u / max(1.0, n_u.sum())
     freq = np.power(np.clip(comp, 1e-12, None), 1.0 / float(power)) * float(y.size)
     known = freq[:num_known]
