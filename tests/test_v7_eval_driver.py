@@ -197,3 +197,36 @@ def test_driver_plans_o7_per_split(tmp_path, capsys):
     d.o7()
     out = capsys.readouterr().out
     assert out.count("o7_sibling_geometry.py") == 2 and "K_dlogit=" in out and "--ep0" in out
+
+
+def test_o8_runs_and_base_matches_o7_kmeans(tmp_path):
+    runs = _o7_synthetic(tmp_path)
+    o7 = tmp_path / "o7"
+    r = subprocess.run([sys.executable, str(OFF / "o7_sibling_geometry.py"), "--runs", *runs,
+                        "--ep0", str(tmp_path / "ep0_test.npz"), "--seeds", "0,1", "--n-perm", "20", "--out", str(o7)],
+                       capture_output=True, text=True, cwd=str(ROOT))
+    assert r.returncode == 0, r.stderr[-2000:]
+    out = tmp_path / "o8"
+    r = subprocess.run([sys.executable, str(OFF / "o8_counterfactual.py"), "--runs", runs[0], runs[1],
+                        "--o7-summary", str(o7 / "summary.json"), "--seeds", "0,1", "--out", str(out)],
+                       capture_output=True, text=True, cwd=str(ROOT))
+    assert r.returncode == 0, r.stderr[-2000:]
+    rep = json.loads((out / "summary.json").read_text())
+    assert "compact_novel_all_0.8" in rep["deltas_vs_base"] and "repel_fragile_0.5" in rep["deltas_vs_base"]
+    assert rep["deltas_vs_base"]["repel_fragile_0.5"]["sibling_d_ratio_fragile"] > 1.2
+    assert rep["deltas_vs_base"]["compact_novel_all_0.6"]["spread_ratio_novel"] < 0.6
+    # unedited K-means equals O7's per-class result for the same seeds (same K-means)
+    import csv as _csv
+    rows = list(_csv.DictReader((out / "results.csv").open()))
+    base_r0 = np.mean([float(x["new"]) for x in rows if x["run"] == "r0" and x["edit"] == "base"])
+    pairs = list(_csv.DictReader((o7 / "pairs.csv").open()))
+    o7_new_r0 = np.mean([float(x["acc_n"]) for x in pairs if x["run"] == "r0"])
+    assert abs(base_r0 - o7_new_r0) < 1e-6
+
+
+def test_driver_plans_o8_after_o7(tmp_path, capsys):
+    m = _manifest(tmp_path)
+    d = drv.Driver(m, dry_run=True, force=False, attention=False)
+    d.o8()
+    out = capsys.readouterr().out
+    assert out.count("o8_counterfactual.py") == 2 and "--o7-summary" in out

@@ -31,7 +31,7 @@ from pathlib import Path
 from typing import Any
 
 HERE = Path(__file__).resolve().parent
-STEPS = ("check", "o0", "o1", "o2", "o3", "o4", "o5", "o6", "o7", "bundle")
+STEPS = ("check", "o0", "o1", "o2", "o3", "o4", "o5", "o6", "o7", "o8", "bundle")
 
 
 class Driver:
@@ -357,6 +357,28 @@ class Driver:
             self.run("o7", split, self.py("o7_sibling_geometry.py") + ["--runs"] + [f"{r}={self.npz(r, split)}" for r in runs]
                      + ["--ep0", str(self.npz("ep0", split)), "--seeds", str(cfg.get("km_seeds", "0,1,2")),
                         "--fragile-range", str(cfg.get("fragile_range", 30)), "--out", str(out)])
+
+    # --------------------------------------------------------------- O8
+    def o8(self) -> None:
+        cfg = self.m.get("o8")
+        if not cfg:
+            self.skip("o8", "all", "no 'o8' block in the manifest")
+            return
+        for split in cfg.get("splits", ["test"]):
+            out = self.out / "o8" / split
+            if not self.force and (out / "summary.json").exists():
+                self.skip("o8", split, "done")
+                continue
+            o7 = self.out / "o7" / split / "summary.json"
+            if not (self.dry or o7.exists()):
+                self.skip("o8", split, "run o7 first (needs its fragile list)")
+                continue
+            runs = [r for r in cfg["runs"] if self.have(r, split)]
+            if not runs:
+                self.skip("o8", split, "no run with features")
+                continue
+            self.run("o8", split, self.py("o8_counterfactual.py") + ["--runs"] + [f"{r}={self.npz(r, split)}" for r in runs]
+                     + ["--o7-summary", str(o7), "--seeds", str(cfg.get("km_seeds", "0,1")), "--out", str(out)])
 
     # ------------------------------------------------------------ bundle
     def bundle(self) -> None:

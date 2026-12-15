@@ -42,17 +42,21 @@
     "S_late30_s0old":  {"dir": "server_v6", "final": "pt_m2_p0_late_pr_in100_s0_v6.pt"},
     "S_host_s1":       {"dir": "server_v7", "final": "pt_m2_pr_in100_s1_v7.pt"},
     "S_dlogit_s1":     {"dir": "server_v7", "final": ["pt_m2_p0_dlogit_pr_in100_s1_v7.snap_ep100.pt", "pt_m2_p0_dlogit_pr_in100_s1_v7.pt"],
-                        "snap_pattern": "pt_m2_p0_dlogit_pr_in100_s1_v7.snap_ep{epoch:03d}.pt", "snap_epochs": [5, 6, 7, 10, 20, 50, 100]}
+                        "snap_pattern": "pt_m2_p0_dlogit_pr_in100_s1_v7.snap_ep{epoch:03d}.pt", "snap_epochs": [5, 6, 7, 10, 20, 50, 100]},
+    "S_ro_s0":         {"dir": "server_v7", "final": ["pt_m2_p0_ro_pr_in100_s0_v7.snap_ep100.pt", "pt_m2_p0_ro_pr_in100_s0_v7.pt"], "optional": true},
+    "S_osprior_s0":    {"dir": "server_v7", "final": ["pt_m2_osprior_pr_in100_s0_v7.snap_ep100.pt", "pt_m2_osprior_pr_in100_s0_v7.pt"], "optional": true},
+    "S_oprior_s0":     {"dir": "server_v7", "final": ["pt_m2_oprior_pr_in100_s0_v7.snap_ep100.pt", "pt_m2_oprior_pr_in100_s0_v7.pt"], "optional": true}
   },
 
   "o1_groups": [
     {"name": "K_s0",      "ref": "K_dlogit",  "runs": ["K_dlogit", "K_late21", "K_p0snap", "K_xce", "K_dpatch"], "features": ["cl", "concat"], "splits": ["test", "du"]},
     {"name": "K_s0_host", "ref": "K_host_v6", "runs": ["K_host_v6", "K_ro_v6", "K_p0_v6", "K_dlogit", "K_late21", "K_p0snap", "K_xce", "K_dpatch"], "features": ["cl", "concat"], "splits": ["test"]},
     {"name": "S_s0",      "ref": "S_host_s0", "runs": ["S_host_s0", "S_dlogit_s0old", "S_dpatch_s0old", "S_late30_s0old"], "features": ["cl", "concat"], "splits": ["test", "du"]},
-    {"name": "S_s1",      "ref": "S_host_s1", "runs": ["S_host_s1", "S_dlogit_s1"], "features": ["cl", "concat"], "splits": ["test", "du"]}
+    {"name": "S_s1",      "ref": "S_host_s1", "runs": ["S_host_s1", "S_dlogit_s1"], "features": ["cl", "concat"], "splits": ["test", "du"]},
+    {"name": "S_s0_new",  "ref": "S_host_s0", "runs": ["S_host_s0", "S_ro_s0", "S_osprior_s0", "S_oprior_s0", "S_dlogit_s0old"], "features": ["cl", "concat"], "splits": ["test", "du"]}
   ],
 
-  "o2_runs": ["S_host_s0", "S_host_s1", "S_dlogit_s0old", "S_dpatch_s0old", "S_dlogit_s1", "K_dlogit", "K_p0snap", "K_xce", "K_dpatch", "K_late21", "K_host_v6"],
+  "o2_runs": ["S_osprior_s0", "S_oprior_s0", "S_ro_s0", "S_host_s0", "S_host_s1", "S_dlogit_s0old", "S_dpatch_s0old", "S_dlogit_s1", "K_dlogit", "K_p0snap", "K_xce", "K_dpatch", "K_late21", "K_host_v6"],
 
   "o3_sets": [
     {"name": "kaggle_ep6",   "items": [["K_late21", 6], ["K_dlogit", 6], ["K_p0snap", 6], ["K_xce", 6], ["K_dpatch", 6]]},
@@ -71,6 +75,8 @@
   "o7": {"runs": ["K_dlogit", "K_late21", "K_p0snap", "K_xce", "K_dpatch", "S_host_s0", "S_dlogit_s0old", "S_dpatch_s0old",
                   "S_late30_s0old", "S_host_s1", "S_dlogit_s1"],
          "splits": ["test", "du"], "km_seeds": "0,1,2", "fragile_range": 30},
+
+  "o8": {"runs": ["S_host_s0", "S_host_s1", "K_late21"], "splits": ["test", "du"], "km_seeds": "0,1"},
 
   "o6_sets": [
     {"name": "head_path",  "effects": [["K_dpatch", "K_s0", "K_dpatch"], ["K_xce", "K_s0", "K_xce"], ["K_p0", "K_s0", "K_p0snap"], ["S_dpatch", "S_s0", "S_dpatch_s0old"]]},
