@@ -1,0 +1,76 @@
+{
+  "_readme": "Sua 2 duong dan du lieu va 4 thu muc checkpoint cho dung may. K_* = Kaggle T4 (seed 0), S_* = server A6000. File nao thieu thi buoc lien quan tu bo qua.",
+  "data_root": "D:/data/imagenet100",
+  "splits_root": "D:/splits/imagenet100",
+  "out_root": "D:/pt_v7/eval9",
+  "ckpt_dirs": {
+    "kaggle_v7": "D:/pt_v7/snap",
+    "kaggle_v6": "D:/pt_v7/ckpt",
+    "server_v7": "D:/pt_v7/server_v7",
+    "server_v6": "D:/data/checkpoints_bacon/v6"
+  },
+  "pt_src": null,
+  "device": "cuda",
+  "eval_batch_size": 64,
+  "num_workers": 4,
+  "num_known": 50,
+  "config_from": "S_host_s0",
+  "o0_splits": ["test", "du", "dist"],
+  "o0_all_snapshots": false,
+  "o1_seeds": "0,1,2",
+  "o4_in_ram": true,
+
+  "runs": {
+    "K_dlogit":  {"dir": "kaggle_v7", "final": ["pt_m2_p0_dlogit_pr_in100_s0_v7.snap_ep100.pt", "pt_m2_p0_dlogit_pr_in100_s0_v7.pt"],
+                  "snap_pattern": "pt_m2_p0_dlogit_pr_in100_s0_v7.snap_ep{epoch:03d}.pt", "snap_epochs": [5, 6, 7, 10, 20, 50, 100]},
+    "K_p0snap":  {"dir": "kaggle_v7", "final": ["pt_m2_p0_snap_pr_in100_s0_v7.snap_ep100.pt", "pt_m2_p0_snap_pr_in100_s0_v7.pt"],
+                  "snap_pattern": "pt_m2_p0_snap_pr_in100_s0_v7.snap_ep{epoch:03d}.pt", "snap_epochs": [5, 6, 7, 10, 20, 50, 100]},
+    "K_xce":     {"dir": "kaggle_v7", "final": ["pt_m2_xce_pr_in100_s0_v7.snap_ep100.pt", "pt_m2_xce_pr_in100_s0_v7.pt"],
+                  "snap_pattern": "pt_m2_xce_pr_in100_s0_v7.snap_ep{epoch:03d}.pt", "snap_epochs": [5, 6, 7, 10, 20, 50, 100]},
+    "K_dpatch":  {"dir": "kaggle_v7", "final": ["pt_m2_p0_dpatch_pr_in100_s0_v7.snap_ep100.pt", "pt_m2_p0_dpatch_pr_in100_s0_v7.pt"],
+                  "snap_pattern": "pt_m2_p0_dpatch_pr_in100_s0_v7.snap_ep{epoch:03d}.pt", "snap_epochs": [5, 6, 7, 10, 20, 50, 100]},
+    "K_late21":  {"dir": "kaggle_v7", "final": ["pt_m2_p0_late_pr_in100_s0_v7.snap_ep100.pt", "pt_m2_p0_late_pr_in100_s0_v7.pt"],
+                  "snap_pattern": "pt_m2_p0_late_pr_in100_s0_v7.snap_ep{epoch:03d}.pt", "snap_epochs": [5, 6, 10, 20, 21, 25, 50, 100]},
+    "K_host_v6": {"dir": "kaggle_v6", "final": "pt_m2_pr_in100_s0_v6.pt", "optional": true},
+    "K_p0_v6":   {"dir": "kaggle_v6", "final": "pt_m2_p0_pr_in100_s0_v6.pt", "optional": true},
+    "K_ro_v6":   {"dir": "kaggle_v6", "final": "pt_m2_p0_ro_pr_in100_s0_v6.pt", "optional": true},
+
+    "S_host_s0":       {"dir": "server_v7", "final": ["pt_m2_snap_pr_in100_s0_v7.snap_ep100.pt", "pt_m2_snap_pr_in100_s0_v7.pt"],
+                        "snap_pattern": "pt_m2_snap_pr_in100_s0_v7.snap_ep{epoch:03d}.pt", "snap_epochs": [5, 6, 7, 10, 20, 50]},
+    "S_dlogit_s0old":  {"dir": "server_v6", "final": "pt_m2_p0_dlogit_pr_in100_s0_v6.pt"},
+    "S_dpatch_s0old":  {"dir": "server_v6", "final": "pt_m2_p0_dpatch_pr_in100_s0_v6.pt"},
+    "S_late30_s0old":  {"dir": "server_v6", "final": "pt_m2_p0_late_pr_in100_s0_v6.pt"},
+    "S_host_s1":       {"dir": "server_v7", "final": "pt_m2_pr_in100_s1_v7.pt"},
+    "S_dlogit_s1":     {"dir": "server_v7", "final": ["pt_m2_p0_dlogit_pr_in100_s1_v7.snap_ep100.pt", "pt_m2_p0_dlogit_pr_in100_s1_v7.pt"],
+                        "snap_pattern": "pt_m2_p0_dlogit_pr_in100_s1_v7.snap_ep{epoch:03d}.pt", "snap_epochs": [5, 6, 7, 10, 20, 50, 100]}
+  },
+
+  "o1_groups": [
+    {"name": "K_s0",      "ref": "K_dlogit",  "runs": ["K_dlogit", "K_late21", "K_p0snap", "K_xce", "K_dpatch"], "features": ["cl", "concat"], "splits": ["test", "du"]},
+    {"name": "K_s0_host", "ref": "K_host_v6", "runs": ["K_host_v6", "K_ro_v6", "K_p0_v6", "K_dlogit", "K_late21", "K_p0snap", "K_xce", "K_dpatch"], "features": ["cl", "concat"], "splits": ["test"]},
+    {"name": "S_s0",      "ref": "S_host_s0", "runs": ["S_host_s0", "S_dlogit_s0old", "S_dpatch_s0old", "S_late30_s0old"], "features": ["cl", "concat"], "splits": ["test", "du"]},
+    {"name": "S_s1",      "ref": "S_host_s1", "runs": ["S_host_s1", "S_dlogit_s1"], "features": ["cl", "concat"], "splits": ["test", "du"]}
+  ],
+
+  "o2_runs": ["S_host_s0", "S_host_s1", "S_dlogit_s0old", "S_dpatch_s0old", "S_dlogit_s1", "K_dlogit", "K_p0snap", "K_xce", "K_dpatch", "K_late21", "K_host_v6"],
+
+  "o3_sets": [
+    {"name": "kaggle_ep6",   "items": [["K_late21", 6], ["K_dlogit", 6], ["K_p0snap", 6], ["K_xce", 6], ["K_dpatch", 6]]},
+    {"name": "kaggle_ep100", "items": [["K_late21", "final"], ["K_dlogit", "final"], ["K_p0snap", "final"], ["K_xce", "final"], ["K_dpatch", "final"]]},
+    {"name": "server_ep6",   "items": [["S_host_s0", 6], ["S_dlogit_s1", 6]]},
+    {"name": "server_final", "items": [["S_host_s0", "final"], ["S_dlogit_s0old", "final"], ["S_dpatch_s0old", "final"], ["S_late30_s0old", "final"], ["S_host_s1", "final"], ["S_dlogit_s1", "final"]]}
+  ],
+
+  "o4_sources": ["pretrained", "S_host_s0", "S_host_s1"],
+
+  "o5_groups": [
+    {"name": "kaggle_early", "ref": "K_late21", "runs": ["K_late21", "K_dlogit", "K_p0snap", "K_xce", "K_dpatch"], "epochs": [5, 6, 10, 20], "lock_epoch": 10},
+    {"name": "kaggle_all",   "ref": "K_dlogit", "runs": ["K_dlogit", "K_late21", "K_p0snap", "K_xce", "K_dpatch"], "epochs": [5, 6, 10, 20, 50, 100], "lock_epoch": 10}
+  ],
+
+  "o6_sets": [
+    {"name": "head_path",  "effects": [["K_dpatch", "K_s0", "K_dpatch"], ["K_xce", "K_s0", "K_xce"], ["K_p0", "K_s0", "K_p0snap"], ["S_dpatch", "S_s0", "S_dpatch_s0old"]]},
+    {"name": "patch_path", "effects": [["S_dlogit_s0", "S_s0", "S_dlogit_s0old"], ["S_dlogit_s1", "S_s1", "S_dlogit_s1"], ["K_dlogit", "K_s0_host", "K_dlogit"]]},
+    {"name": "late_path",  "effects": [["S_late30_s0", "S_s0", "S_late30_s0old"], ["K_late21", "K_s0_host", "K_late21"]]}
+  ]
+}

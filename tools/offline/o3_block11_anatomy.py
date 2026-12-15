@@ -117,6 +117,7 @@ def main() -> None:
     parser.add_argument("--split", default="test")
     parser.add_argument("--attention", action="store_true")
     parser.add_argument("--n-images", type=int, default=512)
+    parser.add_argument("--num-known", type=int, default=50, help="Known classes (ImageNet-100-LT: 50)")
     parser.add_argument("--out", type=Path, required=True)
     add_common_args(parser)
     args = parser.parse_args()
@@ -134,7 +135,7 @@ def main() -> None:
         if pre_state is None:
             pre_state = _pretrained_backbone_state(cfg)
         ft = int(cfg["model"]["finetune_from_block"])
-        num_known = int(cfg["data"]["protocol"]["known_class_count"])
+        num_known = int(args.num_known)
         report[tag] = {"epoch": ck.get("epoch"), "weights": weight_deltas(ck["model"], pre_state, ft),
                        "head": head_geometry(ck["model"], num_known)}
         if args.npz_dir is not None:
