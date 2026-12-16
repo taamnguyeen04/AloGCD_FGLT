@@ -33,10 +33,46 @@ from kaggle_wave1 import (  # noqa: E402
 )
 
 SERVER_BASE = Path("/media/RAID5Array/backup_home/tindd4/Alo_SimGCD")
-SERVER_DATA_DEFAULTS = {
-    "in100": SERVER_BASE / "imagenet100",
-    "cifar100": SERVER_BASE / "cifar100",
+SERVER_DATA_DEFAULTS: dict[str, tuple[Path, ...]] = {
+    "in100": (SERVER_BASE / "imagenet100", SERVER_BASE / "data" / "imagenet100"),
+    "cifar100": (SERVER_BASE / "cifar100", SERVER_BASE / "data" / "cifar100"),
+    "cub": (SERVER_BASE / "data" / "cub", SERVER_BASE / "cub", SERVER_BASE / "data"),
+    "cars": (SERVER_BASE / "data" / "cars", SERVER_BASE / "cars", SERVER_BASE / "data" / "stanford_cars"),
+    "aircraft": (
+        SERVER_BASE / "data" / "fgvc-aircraft-2013b",
+        SERVER_BASE / "fgvc-aircraft-2013b",
+        SERVER_BASE / "data" / "aircraft",
+        SERVER_BASE / "aircraft",
+    ),
+    "herbarium19": (SERVER_BASE / "data" / "herbarium19", SERVER_BASE / "herbarium19"),
 }
+
+
+def _auto_data_root(dataset: str) -> Path | None:
+    for cand in SERVER_DATA_DEFAULTS.get(dataset, ()):
+        if dataset == "cub":
+            if (cand / "CUB_200_2011" / "images.txt").is_file() or (cand / "images.txt").is_file():
+                return cand
+        elif cand.is_dir():
+            return cand
+    return None
+
+
+def _split_dir_name(dataset: str, imb_ratio: int, split_tag: str | None) -> str | None:
+    st = str(split_tag or "").strip()
+    tp = f"{st}_" if st else ""
+    if dataset == "cub":
+        return f"cub200_{tp}k100_imb{imb_ratio}"
+    if dataset == "cars":
+        return f"cars196_{tp}k98_imb{imb_ratio}"
+    if dataset == "aircraft":
+        k_air = 50 if st.lower() == "ssb" else 80
+        return f"aircraft_{tp}k{k_air}_imb{imb_ratio}"
+    if dataset == "cifar100":
+        return f"cifar100_k80_imb{imb_ratio}"
+    if dataset == "herbarium19":
+        return f"herbarium19_k341_imb{imb_ratio}"
+    return None
 
 
 def build_command(args: argparse.Namespace) -> tuple[str, list[str], Path]:
@@ -45,27 +81,38 @@ def build_command(args: argparse.Namespace) -> tuple[str, list[str], Path]:
     dataset = args.dataset
     epochs = args.epochs if args.epochs is not None else DEFAULT_EPOCHS.get(dataset, 100)
     imb_ratio = int(args.imb_ratio)
-    imb_suffix = f"-i{imb_ratio}" if dataset in ("cifar100", "herbarium19") else ""
-    slug = f"pt-{key}-{dataset}-s{args.seed}{imb_suffix}-{args.tag}"
+    tag_suffix = f"-{args.split_tag}" if args.split_tag else ""
+    imb_suffix = f"-i{imb_ratio}" if dataset in ("cub", "cars", "aircraft", "cifar100", "herbarium19") else ""
+    slug = f"pt-{key}-{dataset}{tag_suffix}{imb_suffix}-s{args.seed}-{args.tag}"
     if not _slug_ok(slug):
         raise SystemExit(f"invalid slug {slug!r}; use a shorter --tag")
     run_name = slug.replace("-", "_")
 
     if args.data_root:
         data_root = Path(args.data_root)
-    elif dataset in SERVER_DATA_DEFAULTS and SERVER_DATA_DEFAULTS[dataset].is_dir():
-        data_root = SERVER_DATA_DEFAULTS[dataset]
     else:
-        raise SystemExit(
-            f"Could not auto-detect --data-root for {dataset!r}. Pass --data-root explicitly."
-        )
+        detected = _auto_data_root(dataset)
+        if detected is not None:
+            data_root = detected
+        else:
+            raise SystemExit(
+                f"Could not auto-detect --data-root for {dataset!r}. Pass --data-root explicitly."
+            )
 
     if args.splits_root:
         splits_root = Path(args.splits_root)
-    elif dataset == "in100" or args.split_tag:
+    elif dataset == "in100":
         splits_root = V5 / "splits"
     else:
-        splits_root = REPO / "data_uq_idxs"
+        pat = _split_dir_name(dataset, imb_ratio, args.split_tag)
+        if pat and (REPO / "data_uq_idxs" / pat).is_dir():
+            splits_root = REPO / "data_uq_idxs"
+        elif pat and (V5 / "splits" / dataset / pat).is_dir():
+            splits_root = V5 / "splits" / dataset
+        elif pat and (V5 / "splits" / pat).is_dir():
+            splits_root = V5 / "splits"
+        else:
+            splits_root = REPO / "data_uq_idxs"
 
     if args.output_dir:
         output_dir = Path(args.output_dir)

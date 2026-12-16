@@ -1067,7 +1067,8 @@ def main(allowed_baseline: str | None = None) -> None:
     elif dataset_name in ("cars", "stanford_cars", "scars", "car"):
         config["data"]["protocol"]["known_class_count"] = 98
     elif dataset_name in ("aircraft", "fgvc_aircraft", "air"):
-        config["data"]["protocol"]["known_class_count"] = 80
+        _st = str(config["data"]["protocol"].get("split_tag", "") or "").strip().lower()
+        config["data"]["protocol"]["known_class_count"] = 50 if _st == "ssb" else 80
     elif dataset_name in ("herbarium19", "herb19", "herbarium"):
         config["data"]["protocol"]["known_class_count"] = 341
     elif dataset_name in ("inat2018", "inat", "inaturalist", "inaturalist2018"):

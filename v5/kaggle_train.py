@@ -299,12 +299,15 @@ def _prepare_gcd_dataset(
         data_root = f"./data/{norm}"
 
     # 6. Resolve splits_root
+    _st = str(split_tag or "").strip()
+    _tp = f"{_st}_" if _st else ""
     if norm in ("cub", "cub200"):
-        pattern = f"cub200_k100_imb{imb_ratio}"
+        pattern = f"cub200_{_tp}k100_imb{imb_ratio}"
     elif norm in ("cars", "stanford_cars", "scars", "car"):
-        pattern = f"cars196_k98_imb{imb_ratio}"
+        pattern = f"cars196_{_tp}k98_imb{imb_ratio}"
     elif norm in ("aircraft", "fgvc_aircraft", "air"):
-        pattern = f"aircraft_k80_imb{imb_ratio}"
+        _k_air = 50 if _st.lower() == "ssb" else 80
+        pattern = f"aircraft_{_tp}k{_k_air}_imb{imb_ratio}"
     elif norm in ("herbarium", "herbarium19", "herb19"):
         pattern = f"herbarium19_k341_imb{imb_ratio}"
     elif norm in ("inat", "inat2018", "inaturalist", "inaturalist2018"):
@@ -317,10 +320,6 @@ def _prepare_gcd_dataset(
         pattern = "imagenet100"
     else:
         pattern = f"*_imb{imb_ratio}"
-    # A tagged protocol (e.g. the SSB known-class split) lives in a different
-    # directory, so the pattern must include the tag or the split is invisible.
-    if split_tag:
-        pattern = pattern.replace("_k100_", f"_{split_tag}_k100_", 1)
 
     if norm in ("imagenet100", "imagenet-100", "imagenet"):
         if (repo_root / "splits/imagenet100").is_dir():
@@ -331,14 +330,14 @@ def _prepare_gcd_dataset(
             splits_root = str(repo_root / "data_uq_idxs")
     else:
         splits_root = str(repo_root / "data_uq_idxs")
-        if split_tag and (repo_root / "splits" / norm).is_dir():
-            splits_root = str(repo_root / "splits" / norm)
-        elif split_tag and (repo_root / "splits").is_dir():
-            splits_root = str(repo_root / "splits")
-        if (Path(splits_root) / pattern).is_dir():
-            pass
+        if (repo_root.parent / "data_uq_idxs" / pattern).is_dir():
+            splits_root = str(repo_root.parent / "data_uq_idxs")
         elif (repo_root / "data_uq_idxs" / pattern).is_dir():
             splits_root = str(repo_root / "data_uq_idxs")
+        elif split_tag and (repo_root / "splits" / norm / pattern).is_dir():
+            splits_root = str(repo_root / "splits" / norm)
+        elif split_tag and (repo_root / "splits" / pattern).is_dir():
+            splits_root = str(repo_root / "splits")
         else:
             for sdir in search_dirs:
                 if not sdir.is_dir():

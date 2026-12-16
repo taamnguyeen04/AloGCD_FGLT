@@ -97,15 +97,41 @@ HERBARIUM_COMMON = [
     "--dump-features", "final",
 ]
 
+CARS_COMMON = [
+    "--baseline", "bacon",
+    "--dataset-name", "cars",
+    "--batch-size", "128",
+    "--kmeans-backend", "sklearn_cpu",
+    "--disable-tf32",
+    "--rank-audit",
+    "--eval-du-km5-from", "50",
+    "--dump-features", "final",
+]
+
+AIRCRAFT_COMMON = [
+    "--baseline", "bacon",
+    "--dataset-name", "aircraft",
+    "--batch-size", "128",
+    "--kmeans-backend", "sklearn_cpu",
+    "--disable-tf32",
+    "--rank-audit",
+    "--eval-du-km5-from", "50",
+    "--dump-features", "final",
+]
+
 DATASET_COMMON = {
     "in100": IN100_COMMON,
     "cub": CUB_COMMON,
+    "cars": CARS_COMMON,
+    "aircraft": AIRCRAFT_COMMON,
     "cifar100": CIFAR100_COMMON,
     "herbarium19": HERBARIUM_COMMON,
 }
 DATASET_SLUG = {
     "in100": "minhtmnguyntrn/imagenet100-cmc",
     "cub": "nguyntrnminhtm/gcd-data",
+    "cars": "nguyntrnminhtm/gcd-data",
+    "aircraft": "nguyntrnminhtm/gcd-data",
     "cifar100": "nguyntrnminhtm/gcd-data",
     "herbarium19": "parkjohnychae/herbarium-2019",
 }
@@ -115,10 +141,12 @@ DATASET_EXTRA_SOURCES = {
 }
 DATASET_SPLIT_PREFIX = {
     "cub": ("cub200_",),
+    "cars": ("cars196_",),
+    "aircraft": ("aircraft_",),
     "cifar100": ("cifar100_",),
     "herbarium19": ("herbarium19_",),
 }
-DEFAULT_EPOCHS = {"in100": 100, "cub": 100, "cifar100": 200, "herbarium19": 200}
+DEFAULT_EPOCHS = {"in100": 100, "cub": 100, "cars": 100, "aircraft": 100, "cifar100": 200, "herbarium19": 200}
 
 # (slug, description, dataset, recipe flags). Seeds are expanded below.
 WAVE1 = [
@@ -657,8 +685,9 @@ def _build_one(
     run_flags.extend(["--imb-ratio", str(imb_ratio)])
     run_flags.extend(["--seed", str(seed)])
     run_flags.extend(flags)
-    imb_suffix = f"-i{imb_ratio}" if dataset in ("cifar100", "herbarium19") else ""
-    slug = f"pt-{key}-{dataset}-s{seed}{imb_suffix}-{tag}"
+    imb_suffix = f"-i{imb_ratio}" if dataset in ("cub", "cars", "aircraft", "cifar100", "herbarium19") else ""
+    st_suffix = f"-{split_tag}" if split_tag else ""
+    slug = f"pt-{key}-{dataset}{st_suffix}-s{seed}{imb_suffix}-{tag}"
     if not _slug_ok(slug):
         raise SystemExit(
             f"invalid slug {slug!r} (lowercase/digits/dashes, max 50 chars); use a shorter --tag"

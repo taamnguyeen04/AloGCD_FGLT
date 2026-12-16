@@ -221,7 +221,9 @@ class CarsLongTailAdapter:
         image_size = int(data_config.get("image_size", 224))
         crop_pct = float(data_config.get("crop_pct", 0.875))
 
-        split_directory = Path(data_config["splits_root"]) / f"cars196_k{known_class_count}_imb{imbalance_ratio}"
+        split_tag = str(protocol_config.get("split_tag", "") or "").strip()
+        tag_part = f"{split_tag}_" if split_tag else ""
+        split_directory = Path(data_config["splits_root"]) / f"cars196_{tag_part}k{known_class_count}_imb{imbalance_ratio}"
         labeled_indices = _load_split_tensor(split_directory / "l_k_uq_idxs.pt")
         unlabeled_known_indices = _load_split_tensor(split_directory / "unl_k_uq_idxs.pt")
         unlabeled_novel_indices = _load_split_tensor(split_directory / "unl_unk_uq_idxs.pt")
@@ -244,7 +246,10 @@ class CarsLongTailAdapter:
         all_indices = np.concatenate((labeled_indices, all_unlabeled_indices))
 
         train_targets = np.array([t for _, t in train_dataset.samples], dtype=np.int64)
-        known_classes = sorted(set(train_targets[labeled_indices].tolist()))
+        known_classes = sorted(
+            set(train_targets[labeled_indices].tolist())
+            | set(train_targets[unlabeled_known_indices].tolist())
+        )
         novel_classes = sorted(set(train_targets[unlabeled_novel_indices].tolist()))
         if len(known_classes) != known_class_count:
             raise ValueError(f"Expected {known_class_count} known Cars classes, found {len(known_classes)}")
