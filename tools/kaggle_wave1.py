@@ -658,6 +658,29 @@ EXP_SPECS: dict[str, tuple[list[str], str]] = {
          "--eb-w-subproto", "0.35", "--eb-w-repel", "1.0", "--eb-encroach-gamma", "1.15", "--eb-eval-final"],
         "Pillar 2 Full on M1: Compaction + Neutral Macro FN-Mask + Encroachment-Gated Repulsion",
     ),
+    # --- Pillar 2 v2 (Projection-Space EB-FNM + D_U-only EB-Prior, paired-RNG) ---
+    "m2-ebv2-fnm-pr": (
+        ["--recipe", "m2", "--paired-rng", "--enable-eb-v2", "--eb-v2-fnm", "--no-eb-v2-prior",
+         "--eb-v2-mode", "cap_ward", "--eb-v2-fnm-start", "5", "--eb-v2-refresh-freq", "5", "--eb-eval-final"],
+        "Pillar 2 v2 on M2: Projection-Space EB-FNM ONLY (zero z_cls hard-CE, paired RNG)",
+    ),
+    "m2-ebv2-full-pr": (
+        ["--recipe", "m2", "--paired-rng", "--enable-eb-v2", "--eb-v2-fnm", "--eb-v2-prior",
+         "--eb-v2-mode", "cap_ward", "--eb-v2-prior-power", "0.75",
+         "--eb-v2-fnm-start", "5", "--eb-v2-refresh-freq", "5", "--eb-eval-final"],
+        "Pillar 2 v2 Full on M2: Projection-Space EB-FNM + D_U-only EB-Prior (paired RNG)",
+    ),
+    "m1-ebv2-fnm-pr": (
+        ["--recipe", "m1", "--paired-rng", "--enable-eb-v2", "--eb-v2-fnm", "--no-eb-v2-prior",
+         "--eb-v2-mode", "cap_ward", "--eb-v2-fnm-start", "5", "--eb-v2-refresh-freq", "5", "--eb-eval-final"],
+        "Pillar 2 v2 on M1: Projection-Space EB-FNM ONLY (paired RNG)",
+    ),
+    "m1-ebv2-full-pr": (
+        ["--recipe", "m1", "--paired-rng", "--enable-eb-v2", "--eb-v2-fnm", "--eb-v2-prior",
+         "--eb-v2-mode", "cap_ward", "--eb-v2-prior-power", "0.75",
+         "--eb-v2-fnm-start", "5", "--eb-v2-refresh-freq", "5", "--eb-eval-final"],
+        "Pillar 2 v2 Full on M1: Projection-Space EB-FNM + D_U-only EB-Prior (paired RNG)",
+    ),
 }
 
 EXP_ALIASES = {

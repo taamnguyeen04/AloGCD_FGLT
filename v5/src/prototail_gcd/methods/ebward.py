@@ -17,11 +17,14 @@ verifications Verif 1/1b, Verif 2a/2b, and OFF-1..OFF-6:
 
 from __future__ import annotations
 
+import math
 import random
+from contextlib import contextmanager
 from pathlib import Path
 from typing import Any
 
 import numpy as np
+from scipy.optimize import linear_sum_assignment
 import torch
 import torch.nn as nn
 import torch.nn.functional as F
@@ -567,6 +570,377 @@ def extract_loader_cls_features(
     return res
 
 
+@contextmanager
+def preserve_rng():
+    """Preserve Python, NumPy, and PyTorch (CPU + CUDA) RNG states across refreshes."""
+    py_state = random.getstate()
+    np_state = np.random.get_state()
+    cpu_state = torch.random.get_rng_state()
+    cuda_state = torch.cuda.get_rng_state_all() if torch.cuda.is_available() else None
+    try:
+        yield
+    finally:
+        random.setstate(py_state)
+        np.random.set_state(np_state)
+        torch.random.set_rng_state(cpu_state)
+        if cuda_state is not None:
+            torch.cuda.set_rng_state_all(cuda_state)
+
+
+def semantic_eb_ward(
+    xu: np.ndarray,
+    xl: np.ndarray,
+    yl: np.ndarray,
+    num_classes: int,
+    num_known: int,
+    *,
+    mode: str = "cap_ward",
+    kappa: float = 1.5,
+    overcluster_ratio: int = 2,
+    seed: int = 0,
+    n_init_fine: int = 2,
+    fine_labels: np.ndarray | None = None,
+) -> dict[str, np.ndarray]:
+    """Anchored Cap-Ward / EB-Ward returning exact semantic class IDs:
+      - Known anchors -> ground-truth class ID in `0..num_known-1`
+      - Novel roots   -> `num_known..num_classes-1` (sorted by size desc)
+    """
+    xs_n = _l2_norm_np(xu)
+    N, D = xs_n.shape
+    C = int(num_classes)
+    K_known = int(num_known)
+
+    if fine_labels is None:
+        k_fine = max(1, min(N, int(overcluster_ratio) * C))
+        raw_fine = KMeans(
+            n_clusters=k_fine,
+            random_state=int(seed),
+            n_init=int(n_init_fine),
+        ).fit_predict(xs_n)
+    else:
+        raw_fine = np.asarray(fine_labels, dtype=np.int64)
+    fine = np.unique(raw_fine, return_inverse=True)[1].reshape(-1).astype(np.int64)
+    m = int(fine.max()) + 1
+
+    yl_arr = np.asarray(yl, dtype=np.int64).reshape(-1)
+    xl_n = _l2_norm_np(xl) if (xl is not None and len(yl_arr) > 0) else np.zeros((0, D), dtype=np.float32)
+    anchored = len(yl_arr) > 0
+    a_classes = np.unique(yl_arr) if anchored else np.zeros(0, dtype=np.int64)
+    K = len(a_classes)
+    n_nodes = m + K
+    n_bar = np.float32(max(1.0, N / float(max(C, 1))))
+
+    cnt = np.zeros(n_nodes, dtype=np.float32)
+    tot = np.zeros((n_nodes, D), dtype=np.float32)
+    np.add.at(cnt, fine, 1.0)
+    np.add.at(tot, fine, xs_n)
+    if anchored:
+        a_idx = {int(c): m + j for j, c in enumerate(a_classes)}
+        lab_node = np.asarray([a_idx[int(c)] for c in yl_arr], dtype=np.int64)
+        np.add.at(cnt, lab_node, 1.0)
+        np.add.at(tot, lab_node, xl_n)
+
+    def _neff(c_arr: np.ndarray) -> np.ndarray:
+        if mode == "cap_ward":
+            return np.minimum(c_arr, n_bar)
+        if mode == "eb_ward":
+            s = np.float32(kappa) * n_bar
+            return s * (c_arr / (c_arr + s))
+        if mode == "ward":
+            return c_arr
+        raise ValueError(f"Unknown merge mode: {mode!r}")
+
+    is_anchor = np.zeros(n_nodes, dtype=bool)
+    is_anchor[m:] = True
+    alive = cnt > 0
+    allowed = alive[:, None] & alive[None, :] & ~(is_anchor[:, None] & is_anchor[None, :])
+    np.fill_diagonal(allowed, False)
+
+    safe = np.maximum(cnt, np.float32(1.0))
+    mean = tot / safe[:, None]
+    sq = np.sum(mean * mean, axis=1)
+    d2 = np.maximum(np.float32(0.0), sq[:, None] + sq[None, :] - np.float32(2.0) * (mean @ mean.T))
+    neff = _neff(cnt)
+    w = (neff[:, None] * neff[None, :]) / np.maximum(neff[:, None] + neff[None, :], np.float32(1e-12))
+    s_raw = np.where(allowed, -w * d2, np.float32(-np.inf))
+
+    row_argmax = np.argmax(s_raw, axis=1)
+    row_max = s_raw[np.arange(n_nodes), row_argmax]
+
+    parent = np.arange(n_nodes, dtype=np.int64)
+    groups = int(alive.sum())
+
+    while groups > C:
+        a = int(np.argmax(row_max))
+        if not np.isfinite(row_max[a]):
+            break
+        b = int(row_argmax[a])
+        if is_anchor[b] or (not is_anchor[a] and cnt[b] > cnt[a]):
+            a, b = b, a
+        cnt[a] += cnt[b]
+        tot[a] += tot[b]
+        parent[b] = a
+        alive[b] = False
+        allowed[b, :] = False
+        allowed[:, b] = False
+        s_raw[b, :] = -np.inf
+        s_raw[:, b] = -np.inf
+        row_max[b] = -np.inf
+        safe[a] = max(cnt[a], np.float32(1.0))
+        mean[a] = tot[a] / safe[a]
+        sq[a] = float(mean[a] @ mean[a])
+        d2_a = np.maximum(np.float32(0.0), sq[a] + sq - np.float32(2.0) * (mean @ mean[a]))
+        neff[a] = _neff(cnt[a : a + 1])[0]
+        w_a = (neff[a] * neff) / np.maximum(neff[a] + neff, np.float32(1e-12))
+        rs = np.where(allowed[a, :], -w_a * d2_a, np.float32(-np.inf))
+        s_raw[a, :] = rs
+        s_raw[:, a] = rs
+
+        row_argmax[a] = int(np.argmax(rs))
+        row_max[a] = rs[row_argmax[a]]
+        improved = rs > row_max
+        row_max[improved] = rs[improved]
+        row_argmax[improved] = a
+        stale = alive & ((row_argmax == b) | ((row_argmax == a) & (~improved)))
+        if stale.any():
+            idx_s = np.where(stale)[0]
+            ra = np.argmax(s_raw[idx_s], axis=1)
+            row_argmax[idx_s] = ra
+            row_max[idx_s] = s_raw[idx_s, ra]
+        groups -= 1
+
+    def _root(i: int) -> int:
+        while parent[i] != i:
+            parent[i] = parent[parent[i]]
+            i = parent[i]
+        return i
+
+    roots = np.asarray([_root(i) for i in range(n_nodes)], dtype=np.int64)
+    r_rows = roots[fine]
+
+    nov_roots = [int(r) for r in np.unique(roots[alive]) if r < m]
+    nov_roots.sort(key=lambda r: (-float(cnt[r]), r))
+    num_novel = max(1, C - K_known)
+    nov_to_sem = {r: K_known + (idx % num_novel) for idx, r in enumerate(nov_roots)}
+
+    sem_u = np.empty(N, dtype=np.int64)
+    in_anchor_u = r_rows >= m
+    if in_anchor_u.any():
+        sem_u[in_anchor_u] = a_classes[r_rows[in_anchor_u] - m]
+    if (~in_anchor_u).any():
+        sem_u[~in_anchor_u] = np.asarray([nov_to_sem[int(r)] for r in r_rows[~in_anchor_u]], dtype=np.int64)
+
+    du_counts = np.bincount(sem_u, minlength=C).astype(np.float32)
+    return {
+        "sem_u": sem_u,
+        "in_anchor_u": in_anchor_u,
+        "du_counts": du_counts,
+        "fine_u": fine,
+    }
+
+
+def align_du_counts_to_head(
+    sem_u: np.ndarray,
+    head_probs_u: np.ndarray | None,
+    du_counts: np.ndarray,
+    num_classes: int,
+    num_known: int,
+) -> np.ndarray:
+    """Align EB-Ward Novel counts to classification head columns `num_known..num_classes-1`."""
+    C = int(num_classes)
+    K = int(num_known)
+    aligned = np.ones(C, dtype=np.float32)
+    aligned[:K] = np.maximum(du_counts[:K], 1.0)
+    n_nov = C - K
+    if n_nov <= 0:
+        return aligned
+    if head_probs_u is None or len(head_probs_u) != len(sem_u):
+        aligned[K:] = np.maximum(np.sort(du_counts[K:])[::-1], 1.0)
+        return aligned
+    M = np.zeros((n_nov, n_nov), dtype=np.float64)
+    nov_mask = sem_u >= K
+    if nov_mask.any():
+        nov_ids = sem_u[nov_mask] - K
+        nov_probs = head_probs_u[nov_mask, K:]
+        for j in range(n_nov):
+            mj = nov_ids == j
+            if mj.any():
+                M[j] = nov_probs[mj].sum(axis=0)
+    rr, cc = linear_sum_assignment(-M)
+    for eb_j, head_col in zip(rr, cc):
+        aligned[K + int(head_col)] = max(float(du_counts[K + int(eb_j)]), 1.0)
+    return aligned
+
+
+def du_eb_prior_loss(
+    logits: torch.Tensor,
+    labeled_mask: torch.Tensor,
+    du_freqs: torch.Tensor,
+    *,
+    num_views: int = 2,
+    temperature: float = 0.1,
+    power: float = 0.75,
+) -> torch.Tensor:
+    """D_U-only Long-Tail prior regularizer on unlabeled batch views (fp32-safe)."""
+    with _autocast_cuda(False):
+        u_mask = ~labeled_mask.bool()
+        if u_mask.any():
+            u_logits = torch.cat([v[u_mask] for v in logits.float().chunk(num_views)], dim=0)
+        else:
+            u_logits = logits.float()
+        avg_probs_u = (u_logits / float(temperature)).softmax(dim=1).mean(dim=0)
+        freqs = du_freqs.to(device=avg_probs_u.device, dtype=torch.float32).clamp_min(1.0)
+        adjusted = avg_probs_u / freqs.pow(float(power))
+        adjusted = adjusted / adjusted.sum().clamp_min(1e-12)
+        return (adjusted * torch.log(adjusted.clamp_min(1e-12))).sum() + math.log(float(adjusted.numel()))
+
+
+def info_nce_logits_fnm(
+    features: torch.Tensor,
+    *,
+    cluster_ids: torch.Tensor | None = None,
+    labeled_mask: torch.Tensor | None = None,
+    known_targets: torch.Tensor | None = None,
+    num_views: int = 2,
+    temperature: float = 1.0,
+) -> tuple[torch.Tensor, torch.Tensor, float]:
+    """Projection-space InfoNCE with neutral EB-Ward False-Negative Masking (fp32-safe)."""
+    with _autocast_cuda(False):
+        dev = features.device
+        n_total = int(features.size(0))
+        b = n_total // int(num_views)
+        sample_ids = torch.arange(b, device=dev).repeat(num_views)
+        pos_mask_full = sample_ids[:, None].eq(sample_ids[None, :])
+
+        feats_n = F.normalize(features.float(), dim=1)
+        sim = feats_n @ feats_n.T
+
+        eye = torch.eye(n_total, dtype=torch.bool, device=dev)
+        pos_mask = pos_mask_full[~eye].view(n_total, -1)
+        sim_off = sim[~eye].view(n_total, -1)
+        positives = sim_off[pos_mask].view(n_total, -1)
+        negatives = sim_off[~pos_mask].view(n_total, -1)
+
+        masked_frac = 0.0
+        if cluster_ids is not None:
+            cid = cluster_ids.to(dev).long().reshape(b)
+            same_c = (cid[:, None] >= 0) & (cid[:, None] == cid[None, :])
+            if labeled_mask is not None and known_targets is not None:
+                lmask = labeled_mask.to(dev).bool().reshape(b)
+                kt = known_targets.to(dev).long().reshape(b)
+                ll = lmask[:, None] & lmask[None, :]
+                fn_base = torch.where(ll, kt[:, None] == kt[None, :], same_c)
+            else:
+                fn_base = same_c
+            fn_full = fn_base.repeat(num_views, num_views)
+            fn_off = fn_full[~eye].view(n_total, -1)
+            neg_fn = fn_off[~pos_mask].view(n_total, -1)
+            has_neg = (~neg_fn).any(dim=1, keepdim=True)
+            eff_mask = neg_fn & has_neg
+            masked_frac = float(eff_mask.float().mean().item())
+            positives = positives / float(temperature)
+            negatives = (negatives / float(temperature)).masked_fill(eff_mask, -1e9)
+            logits = torch.cat((positives, negatives), dim=1)
+        else:
+            logits = torch.cat((positives, negatives), dim=1) / float(temperature)
+
+        targets = torch.zeros(n_total, dtype=torch.long, device=dev)
+        return logits, targets, masked_frac
+
+
+@torch.no_grad()
+def refresh_eb_v2_state(
+    model: Any,
+    dist_loader: Any,
+    baseline: Any,
+    device: torch.device,
+    *,
+    num_classes: int,
+    num_known: int,
+    epoch: int,
+    seed: int = 0,
+    mode: str = "cap_ward",
+    kappa: float = 1.5,
+    overcluster_ratio: int = 2,
+    use_fp16: bool = False,
+    student_temp: float = 0.1,
+) -> dict[str, Any]:
+    """RNG-preserving refresh of Semantic Cap-Ward/EB-Ward cache (sid -> cid, aligned D_U freqs)."""
+    was_training = bool(getattr(model, "training", False))
+    cl_list, y_list, lab_list, sid_list, prob_list = [], [], [], [], []
+    with preserve_rng():
+        if hasattr(model, "eval"):
+            model.eval()
+        try:
+            with _autocast_cuda(use_fp16 and device.type == "cuda"):
+                for batch in dist_loader:
+                    if hasattr(batch, "images") and hasattr(batch, "known_targets"):
+                        images = batch.images
+                        targets = batch.known_targets
+                        sids = getattr(batch, "sample_ids", None)
+                        lab = getattr(batch, "labeled_mask", None)
+                    else:
+                        images, targets = batch[0], batch[1]
+                        sids = batch[2] if len(batch) >= 3 else None
+                        lab = batch[3] if len(batch) >= 4 else None
+                    out = baseline.forward_eval(model, images.to(device, non_blocking=True))
+                    cl_b = out.branches.get("contrastive") or out.branches.get("student")
+                    ce_b = out.branches.get("classification") or out.branches.get("student")
+                    cl_f = F.normalize(cl_b.global_features.float(), dim=-1).cpu().numpy()
+                    cl_list.append(cl_f.astype(np.float32))
+                    if epoch > 0 and ce_b is not None and ce_b.logits is not None:
+                        p = (ce_b.logits.float() / float(student_temp)).softmax(dim=1).cpu().numpy()
+                        prob_list.append(p.astype(np.float32))
+                    y_np = targets.detach().cpu().numpy().astype(np.int64) if hasattr(targets, "detach") else np.asarray(targets, dtype=np.int64)
+                    y_list.append(y_np)
+                    lab_np = lab.detach().cpu().numpy().astype(bool) if (lab is not None and hasattr(lab, "detach")) else (np.asarray(lab, dtype=bool) if lab is not None else np.ones_like(y_np, dtype=bool))
+                    lab_list.append(lab_np)
+                    sid_np = sids.detach().cpu().numpy().astype(np.int64) if (sids is not None and hasattr(sids, "detach")) else (np.asarray(sids, dtype=np.int64) if sids is not None else np.arange(len(y_np), dtype=np.int64))
+                    sid_list.append(sid_np)
+        finally:
+            if was_training and hasattr(model, "train"):
+                model.train()
+
+        cl_all = np.concatenate(cl_list, axis=0)
+        y_all = np.concatenate(y_list, axis=0)
+        lab_all = np.concatenate(lab_list, axis=0)
+        sid_all = np.concatenate(sid_list, axis=0)
+        probs_all = np.concatenate(prob_list, axis=0) if prob_list else None
+
+        xu = cl_all[~lab_all]
+        xl = cl_all[lab_all]
+        yl = y_all[lab_all]
+        sids_u = sid_all[~lab_all]
+        probs_u = probs_all[~lab_all] if probs_all is not None else None
+
+        res = semantic_eb_ward(
+            xu, xl, yl,
+            num_classes=num_classes,
+            num_known=num_known,
+            mode=mode,
+            kappa=kappa,
+            overcluster_ratio=overcluster_ratio,
+            seed=int(seed) + int(epoch),
+            n_init_fine=2,
+        )
+        sem_u = res["sem_u"]
+        du_counts = res["du_counts"]
+        aligned = align_du_counts_to_head(
+            sem_u, probs_u, du_counts,
+            num_classes=num_classes,
+            num_known=num_known,
+        )
+        sid_to_cid = {int(s): int(c) for s, c in zip(sids_u, sem_u)}
+        du_freqs = torch.as_tensor(aligned, dtype=torch.float32, device=device)
+
+    return {
+        "sid_to_cid": sid_to_cid,
+        "du_freqs": du_freqs,
+        "aligned_np": aligned,
+        "used_probs": probs_u is not None,
+    }
+
+
 def knn_purity(
     feats: np.ndarray,
     targets: np.ndarray,
@@ -661,47 +1035,51 @@ def evaluate_eb_ward_final(
         y = payload["y"]
         kn = y < int(known_class_count)
         pur10 = knn_purity(x, y, known_class_count, k=10)
-        per_seed = []
-        leaks = []
-        for s in seeds:
-            out = eb_ward_merge(
-                x,
-                num_classes=num_classes,
-                xl=xl,
-                yl=yl,
-                overcluster_ratio=overcluster_ratio,
-                mode="eb_ward",
-                kappa=kappa,
-                seed=int(s),
-                n_init_fine=3,
+        for mode_name, label_tag in (("eb_ward", "EB-WARD FINAL"), ("cap_ward", "CAP-WARD FINAL")):
+            per_seed = []
+            leaks = []
+            for s in seeds:
+                out = eb_ward_merge(
+                    x,
+                    num_classes=num_classes,
+                    xl=xl,
+                    yl=yl,
+                    overcluster_ratio=overcluster_ratio,
+                    mode=mode_name,
+                    kappa=kappa,
+                    seed=int(s),
+                    n_init_fine=3,
+                )
+                m = clustering_metrics(
+                    y,
+                    out["pred"],
+                    known_class_count,
+                    class_counts=counts_arr,
+                    accuracy_scale=100.0,
+                    empty_group_value=-1.0,
+                )
+                per_seed.append(m)
+                leaks.append(100.0 * float(out["in_anchor"][~kn].mean()) if (~kn).any() else 0.0)
+            keys = ("all_acc", "known_acc", "novel_acc", "h_score", "k_many", "k_med", "k_few", "u_many", "u_med", "u_few")
+            agg = {}
+            for k_name in keys:
+                vals = [float(r[k_name]) for r in per_seed if r.get(k_name) is not None and float(r[k_name]) >= 0]
+                if vals:
+                    agg[k_name] = round(float(np.mean(vals)), 2)
+                    if k_name in ("all_acc", "known_acc", "novel_acc"):
+                        agg[f"{k_name}_std"] = round(float(np.std(vals)), 2)
+            agg["leak_pct"] = round(float(np.mean(leaks)), 2)
+            agg["knn10_purity"] = pur10
+            if mode_name == "eb_ward":
+                summary["splits"][split_name] = agg
+            else:
+                summary.setdefault("cap_ward_splits", {})[split_name] = agg
+            print(
+                f"[{label_tag}] {split_name.upper():<4} | "
+                f"All={agg['all_acc']:.2f}±{agg.get('all_acc_std', 0.0):.2f} "
+                f"Old={agg['known_acc']:.2f} New={agg['novel_acc']:.2f} "
+                f"uFew={agg.get('u_few', -1.0):.2f} Leak={agg['leak_pct']:.1f}% | "
+                f"10-NN Purity All={pur10['all']:.2f} Old={pur10['old']:.2f} New={pur10['new']:.2f}",
+                flush=True,
             )
-            m = clustering_metrics(
-                y,
-                out["pred"],
-                known_class_count,
-                class_counts=counts_arr,
-                accuracy_scale=100.0,
-                empty_group_value=-1.0,
-            )
-            per_seed.append(m)
-            leaks.append(100.0 * float(out["in_anchor"][~kn].mean()) if (~kn).any() else 0.0)
-        keys = ("all_acc", "known_acc", "novel_acc", "h_score", "k_many", "k_med", "k_few", "u_many", "u_med", "u_few")
-        agg = {}
-        for k_name in keys:
-            vals = [float(r[k_name]) for r in per_seed if r.get(k_name) is not None and float(r[k_name]) >= 0]
-            if vals:
-                agg[k_name] = round(float(np.mean(vals)), 2)
-                if k_name in ("all_acc", "known_acc", "novel_acc"):
-                    agg[f"{k_name}_std"] = round(float(np.std(vals)), 2)
-        agg["leak_pct"] = round(float(np.mean(leaks)), 2)
-        agg["knn10_purity"] = pur10
-        summary["splits"][split_name] = agg
-        print(
-            f"[EB-WARD FINAL] {split_name.upper():<4} | "
-            f"All={agg['all_acc']:.2f}±{agg.get('all_acc_std', 0.0):.2f} "
-            f"Old={agg['known_acc']:.2f} New={agg['novel_acc']:.2f} "
-            f"uFew={agg.get('u_few', -1.0):.2f} Leak={agg['leak_pct']:.1f}% | "
-            f"10-NN Purity All={pur10['all']:.2f} Old={pur10['old']:.2f} New={pur10['new']:.2f}",
-            flush=True,
-        )
     return summary

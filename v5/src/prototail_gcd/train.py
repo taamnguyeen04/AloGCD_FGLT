@@ -868,6 +868,19 @@ def main(allowed_baseline: str | None = None) -> None:
                         help="Enable EB-Ward Neutral Macro-Group False-Negative Masking (default: True)")
     parser.add_argument("--eb-eval-final", action=argparse.BooleanOptionalAction, default=None,
                         help="Run final Pillar 1 EB-Ward + 10-NN purity evaluation and dump .npz features")
+    # ---- Pillar 2 v2 (Projection-Space EB-FNM + D_U-only EB-Prior)
+    parser.add_argument("--enable-eb-v2", action="store_true", default=False,
+                        help="Enable Pillar 2 v2 (Projection-Space EB-FNM and/or D_U-only EB-Prior)")
+    parser.add_argument("--eb-v2-fnm", action=argparse.BooleanOptionalAction, default=True,
+                        help="Enable neutral EB-Ward False-Negative Masking in contrastive_head InfoNCE")
+    parser.add_argument("--eb-v2-prior", action=argparse.BooleanOptionalAction, default=False,
+                        help="Replace BaCon distribution_regularizer with D_U-only EB-Prior")
+    parser.add_argument("--eb-v2-mode", choices=("cap_ward", "eb_ward", "ward"), default="cap_ward")
+    parser.add_argument("--eb-v2-prior-power", type=float, default=0.75)
+    parser.add_argument("--eb-v2-fnm-start", type=int, default=5,
+                        help="0-based epoch index to start EB-FNM (default: 5 -> ep 6, after head warmup)")
+    parser.add_argument("--eb-v2-refresh-freq", type=int, default=5,
+                        help="Epochs between Pillar 2 v2 Semantic EB-Ward refreshes (default: 5)")
     arguments, _ = parser.parse_known_args()
     recipe_info = apply_recipe(arguments)
 
@@ -1291,9 +1304,29 @@ def main(allowed_baseline: str | None = None) -> None:
     eb_w_repel = float(getattr(arguments, "eb_w_repel", 1.0))
     eb_encroach_gamma = float(getattr(arguments, "eb_encroach_gamma", 1.15))
     eb_fn_mask = bool(getattr(arguments, "eb_fn_mask", True))
+    enable_eb_v2 = bool(getattr(arguments, "enable_eb_v2", False))
+    eb_v2_fnm = bool(getattr(arguments, "eb_v2_fnm", True))
+    eb_v2_prior = bool(getattr(arguments, "eb_v2_prior", False))
+    eb_v2_mode = str(getattr(arguments, "eb_v2_mode", "cap_ward"))
+    eb_v2_prior_power = float(getattr(arguments, "eb_v2_prior_power", 0.75))
+    eb_v2_fnm_start = int(getattr(arguments, "eb_v2_fnm_start", 5))
+    eb_v2_refresh_freq = max(1, int(getattr(arguments, "eb_v2_refresh_freq", 5)))
     eb_eval_final_arg = getattr(arguments, "eb_eval_final", None)
-    eb_eval_final = bool(eb_eval_final_arg) if eb_eval_final_arg is not None else enable_eb_plugin
+    eb_eval_final = bool(eb_eval_final_arg) if eb_eval_final_arg is not None else (enable_eb_plugin or enable_eb_v2)
     eb_plugin = None
+    if enable_eb_v2:
+        context["eb_v2_use_fnm"] = eb_v2_fnm
+        context["eb_v2_use_prior"] = eb_v2_prior
+        context["eb_v2_prior_power"] = eb_v2_prior_power
+        context["eb_v2_fnm_start"] = eb_v2_fnm_start
+        print("=" * 68)
+        print(
+            f"[EB-WARD PILLAR 2 v2 ACTIVE] mode={eb_v2_mode} | "
+            f"fnm={'ON' if eb_v2_fnm else 'OFF'} (start_ep={eb_v2_fnm_start + 1}) | "
+            f"du_prior={'ON' if eb_v2_prior else 'OFF'} (power={eb_v2_prior_power:.2f}) | "
+            f"refresh_every={eb_v2_refresh_freq}"
+        )
+        print("=" * 68, flush=True)
     if enable_eb_plugin:
         from prototail_gcd.methods.ebward import HierarchicalEBProtoLoss
 
@@ -1872,6 +1905,45 @@ def main(allowed_baseline: str | None = None) -> None:
                     f"med_sp(K/N)={eb_stats['med_kn_sp']:.3f}/{eb_stats['med_nov_sp']:.3f}",
                     flush=True,
                 )
+            if (
+                enable_eb_v2
+                and dist_loader is not None
+                and (
+                    epoch == 0
+                    or epoch == eb_v2_fnm_start
+                    or (epoch % eb_v2_refresh_freq == 0)
+                )
+            ):
+                from prototail_gcd.methods.ebward import refresh_eb_v2_state
+
+                t0_eb2 = time.monotonic()
+                eb2_state = refresh_eb_v2_state(
+                    model,
+                    dist_loader,
+                    baseline,
+                    device,
+                    num_classes=dataset.num_classes,
+                    num_known=known_class_count,
+                    epoch=epoch,
+                    seed=seed,
+                    mode=eb_v2_mode,
+                    kappa=eb_kappa,
+                    overcluster_ratio=eb_overcluster_ratio,
+                    use_fp16=use_fp16_flag,
+                    student_temp=float(baseline_config.get("student_temp", 0.1)),
+                )
+                engine.context["eb_v2_sid_to_cid"] = eb2_state["sid_to_cid"]
+                engine.context["eb_v2_du_freqs"] = eb2_state["du_freqs"]
+                t_sel += time.monotonic() - t0_eb2
+                al = eb2_state["aligned_np"]
+                kn_c, nv_c = al[:known_class_count], al[known_class_count:]
+                print(
+                    f"[EB-V2 REFRESH] ep={epoch + 1:3d} ({time.monotonic() - t0_eb2:.2f}s) | "
+                    f"mode={eb_v2_mode} | D_U Kn={kn_c.sum():.0f} Nv={nv_c.sum():.0f} | "
+                    f"Kn min/med/max={kn_c.min():.0f}/{np.median(kn_c):.0f}/{kn_c.max():.0f} | "
+                    f"Nv min/med/max={nv_c.min():.0f}/{np.median(nv_c):.0f}/{nv_c.max():.0f}",
+                    flush=True,
+                )
             t0_tr = time.monotonic()
             train_metrics = engine.train_epoch(dataset.train_loader, epoch)
             t_train = time.monotonic() - t0_tr
@@ -2245,6 +2317,16 @@ def main(allowed_baseline: str | None = None) -> None:
             file_prefix=experiment_name,
         )
     summary_data["eb_plugin_enabled"] = enable_eb_plugin
+    summary_data["eb_v2_enabled"] = enable_eb_v2
+    if enable_eb_v2:
+        summary_data["eb_v2_config"] = {
+            "fnm": eb_v2_fnm,
+            "prior": eb_v2_prior,
+            "mode": eb_v2_mode,
+            "prior_power": eb_v2_prior_power,
+            "fnm_start": eb_v2_fnm_start,
+            "refresh_freq": eb_v2_refresh_freq,
+        }
     if enable_eb_plugin:
         summary_data["eb_plugin_config"] = {
             "start_epoch": eb_start_epoch,

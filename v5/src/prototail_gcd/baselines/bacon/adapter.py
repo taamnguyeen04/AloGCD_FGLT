@@ -182,12 +182,29 @@ class BaConAdapter:
             teacher_logits,
             int(context["epoch"]),
         )
-        distribution_loss = distribution_regularizer(
-            class_logits,
-            frequencies,
-            temperature=float(config["student_temp"]),
-            power=float(config["distribution_power"]),
-        )
+        if bool(context.get("eb_v2_use_prior", False)) and context.get("eb_v2_du_freqs") is not None:
+            from prototail_gcd.methods.ebward import du_eb_prior_loss
+
+            orig_mask_prior = (
+                torch.as_tensor(batch.original_labeled_mask, device=class_logits.device).bool()
+                if batch.original_labeled_mask is not None
+                else mask
+            )
+            distribution_loss = du_eb_prior_loss(
+                class_logits,
+                orig_mask_prior,
+                context["eb_v2_du_freqs"],
+                num_views=num_views,
+                temperature=float(config["student_temp"]),
+                power=float(context.get("eb_v2_prior_power", 0.75)),
+            )
+        else:
+            distribution_loss = distribution_regularizer(
+                class_logits,
+                frequencies,
+                temperature=float(config["student_temp"]),
+                power=float(config["distribution_power"]),
+            )
         supervised_logits = labeled_logits / float(config["student_temp"])
         if bool(config.get("use_logit_adjust", False)):
             supervised_logits = supervised_logits - adjustment
@@ -205,11 +222,42 @@ class BaConAdapter:
             + float(config["supervised_weight"]) * classification_loss
         )
 
-        info_logits, info_targets = info_nce_logits(
-            contrastive_features,
-            num_views=num_views,
-            temperature=float(config["contrastive_temperature"]),
-        )
+        eb_fnm_frac = 0.0
+        if (
+            bool(context.get("eb_v2_use_fnm", False))
+            and int(context["epoch"]) >= int(context.get("eb_v2_fnm_start", 5))
+            and context.get("eb_v2_sid_to_cid") is not None
+        ):
+            from prototail_gcd.methods.ebward import info_nce_logits_fnm
+
+            sid_to_cid = context["eb_v2_sid_to_cid"]
+            orig_mask_fnm = (
+                torch.as_tensor(batch.original_labeled_mask, device=class_logits.device).bool()
+                if batch.original_labeled_mask is not None
+                else mask
+            )
+            sid_cpu = batch.sample_ids.detach().cpu().tolist()
+            om_cpu = orig_mask_fnm.detach().cpu().tolist()
+            kt_cpu = targets.detach().cpu().tolist()
+            cid_list = [
+                int(kt_cpu[i]) if om_cpu[i] else sid_to_cid.get(int(sid_cpu[i]), -1)
+                for i in range(len(sid_cpu))
+            ]
+            batch_cid = torch.tensor(cid_list, dtype=torch.long, device=contrastive_features.device)
+            info_logits, info_targets, eb_fnm_frac = info_nce_logits_fnm(
+                contrastive_features,
+                cluster_ids=batch_cid,
+                labeled_mask=orig_mask_fnm,
+                known_targets=targets,
+                num_views=num_views,
+                temperature=float(config["contrastive_temperature"]),
+            )
+        else:
+            info_logits, info_targets = info_nce_logits(
+                contrastive_features,
+                num_views=num_views,
+                temperature=float(config["contrastive_temperature"]),
+            )
         unsupervised_contrastive = F.cross_entropy(info_logits, info_targets)
         normalized_features = F.normalize(contrastive_features, dim=-1)
         feature_views = normalized_features.chunk(num_views)
@@ -477,6 +525,9 @@ class BaConAdapter:
                 classification_objective = classification_objective + v4_bia_w * bia_ce
                 v4_extra_metrics["bia_cl"] = bia_cl
                 v4_extra_metrics["bia_ce"] = bia_ce
+
+        if eb_fnm_frac > 0.0:
+            v4_extra_metrics["eb_v2_fnm_frac"] = class_logits.new_tensor(eb_fnm_frac)
 
         return {
             "total": classification_objective + contrastive_objective,

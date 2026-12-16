@@ -616,6 +616,14 @@ def main() -> None:
     parser.add_argument("--eb-encroach-gamma", type=float, default=None)
     parser.add_argument("--eb-fn-mask", action=argparse.BooleanOptionalAction, default=None)
     parser.add_argument("--eb-eval-final", action=argparse.BooleanOptionalAction, default=None)
+    # Pillar 2 v2 (Projection-Space EB-FNM + D_U-only EB-Prior)
+    parser.add_argument("--enable-eb-v2", action="store_true", default=False)
+    parser.add_argument("--eb-v2-fnm", action=argparse.BooleanOptionalAction, default=None)
+    parser.add_argument("--eb-v2-prior", action=argparse.BooleanOptionalAction, default=None)
+    parser.add_argument("--eb-v2-mode", type=str, default=None)
+    parser.add_argument("--eb-v2-prior-power", type=float, default=None)
+    parser.add_argument("--eb-v2-fnm-start", type=int, default=None)
+    parser.add_argument("--eb-v2-refresh-freq", type=int, default=None)
     parser.add_argument(
         "--use-momentum-teacher",
         "--use_momentum_teacher",
@@ -882,12 +890,26 @@ def main() -> None:
         ("--eb-w-subproto", "eb_w_subproto"),
         ("--eb-w-repel", "eb_w_repel"),
         ("--eb-encroach-gamma", "eb_encroach_gamma"),
+        ("--eb-v2-mode", "eb_v2_mode"),
+        ("--eb-v2-prior-power", "eb_v2_prior_power"),
+        ("--eb-v2-fnm-start", "eb_v2_fnm_start"),
+        ("--eb-v2-refresh-freq", "eb_v2_refresh_freq"),
     ):
         value = getattr(args, attr, None)
         if value is not None:
             cmd.extend([flag, str(value)])
     if getattr(args, "enable_eb_plugin", False):
         cmd.append("--enable-eb-plugin")
+    if getattr(args, "enable_eb_v2", False):
+        cmd.append("--enable-eb-v2")
+    if getattr(args, "eb_v2_fnm", None) is True:
+        cmd.append("--eb-v2-fnm")
+    elif getattr(args, "eb_v2_fnm", None) is False:
+        cmd.append("--no-eb-v2-fnm")
+    if getattr(args, "eb_v2_prior", None) is True:
+        cmd.append("--eb-v2-prior")
+    elif getattr(args, "eb_v2_prior", None) is False:
+        cmd.append("--no-eb-v2-prior")
     if getattr(args, "eb_fn_mask", None) is True:
         cmd.append("--eb-fn-mask")
     elif getattr(args, "eb_fn_mask", None) is False:
