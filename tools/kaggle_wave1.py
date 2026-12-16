@@ -686,6 +686,7 @@ def _build_one(
     bundle_sha: str,
     split_tag: str | None = None,
     imb_ratio: int = 20,
+    eval_interval: int = 10,
     extra_datasets: list[str] | None = None,
 ) -> Path:
     key = _resolve_exp(exp_key)
@@ -712,7 +713,7 @@ def _build_one(
         raise SystemExit(
             f"invalid slug {slug!r} (lowercase/digits/dashes, max 50 chars); use a shorter --tag"
         )
-    runner = _runner(bundle_b64, slug.replace("-", "_"), run_flags, str(epochs), "10")
+    runner = _runner(bundle_b64, slug.replace("-", "_"), run_flags, str(epochs), str(eval_interval))
     compile(runner, f"{slug}/run_script.py", "exec")
     kernel = _write_kernel(out_dir, owner, slug, runner, private, extra_datasets)
     print(f"[Exp]         {key} — {desc}")
@@ -762,6 +763,7 @@ def build_exp(args, bundle: bytes) -> Path:
         bundle_sha=hashlib.sha256(bundle).hexdigest(),
         split_tag=getattr(args, "split_tag", None),
         imb_ratio=int(getattr(args, "imb_ratio", 20) or 20),
+        eval_interval=int(getattr(args, "eval_interval", 10) or 10),
         extra_datasets=getattr(args, "extra_dataset", None),
     )
 
@@ -811,6 +813,8 @@ def main() -> None:
                         help="Split protocol tag, e.g. ssb for the CUB-LT SSB split")
     parser.add_argument("--epochs", type=int, default=None,
                         help="Epochs (default: 100 for in100/cub, 200 for cifar100/herbarium19)")
+    parser.add_argument("--eval-interval", type=int, default=10,
+                        help="Eval interval in epochs (default: 10; use 25 on Herbarium-19 T4 to save CPU KMeans time)")
     # --- waves ---
     parser.add_argument("--batch", choices=sorted(BATCHES), default=None,
                         help="Build every kernel of one wave")
