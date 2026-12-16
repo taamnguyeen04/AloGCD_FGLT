@@ -44,7 +44,12 @@ SERVER_DATA_DEFAULTS: dict[str, tuple[Path, ...]] = {
         SERVER_BASE / "data" / "aircraft",
         SERVER_BASE / "aircraft",
     ),
-    "herbarium19": (SERVER_BASE / "data" / "herbarium19", SERVER_BASE / "herbarium19"),
+    "herbarium19": (
+        SERVER_BASE / "herbarium19",
+        SERVER_BASE / "data" / "herbarium19",
+        SERVER_BASE / "herbarium_19",
+        SERVER_BASE / "data" / "herbarium_19",
+    ),
 }
 
 

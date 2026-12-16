@@ -515,6 +515,26 @@ def expand_matrix():
 # ---------------------------------------------------------------------------
 EXP_SPECS: dict[str, tuple[list[str], str]] = {
     # (extra flags, one-line description)
+    # --- Clean 6-config ProtoTail ablation suite (pre-EB-Ward) ---
+    "base": (["--recipe", "r1"], "Base: BaCon original (no parts, no pseudo, no EMA teacher)"),
+    "pseudo": (
+        ["--recipe", "r1", "--enable-pseudo-labeling", "--enable-novel-pseudo"],
+        "Pseudo: BaCon + Known/Novel pseudo-labeling",
+    ),
+    "proto": (
+        ["--recipe", "r1", "--enable-prototail", "--use-parts", "--ablate-adaptive-capacity"],
+        "Prototype: BaCon + LatentPartModule (no tail-aware capacity reg)",
+    ),
+    "prototail": (
+        ["--recipe", "r1", "--enable-prototail", "--use-parts"],
+        "Prototype_Tailaware: BaCon + LatentPartModule + tail-aware capacity reg",
+    ),
+    "full": (
+        ["--recipe", "r1", "--enable-prototail", "--use-parts", "--enable-pseudo-labeling", "--enable-novel-pseudo"],
+        "Full: BaCon + Prototype_Tailaware + Known/Novel pseudo-labeling",
+    ),
+    "base-m1": (["--recipe", "m1"], "Base + M1: BaCon + EMA teacher + LP-FT (backbone LR scale 0.2)"),
+    # --- Existing recipe shortcuts ---
     "r1": (["--recipe", "r1"], "R1: BaCon, no global EMA teacher"),
     "r2": (["--recipe", "r2"], "R2: R1 + global EMA teacher"),
     "hw": (["--recipe", "hw"], "HW: R2 + head warmup, backbone LR scale 1.0"),
@@ -634,8 +654,9 @@ EXP_ALIASES = {
     "m2-full": "m2",
     "m2-gated": "m2",
     "m2_gated": "m2",
-    "prototype": "p0",
-    "proto": "p0",
+    "prototype": "proto",
+    "prototype_tailaware": "prototail",
+    "prototype-tailaware": "prototail",
     "docx-b": "m1-p0",
     "docx-c": "c",
     "docx-d": "d",
