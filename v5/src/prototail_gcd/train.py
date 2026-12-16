@@ -845,6 +845,29 @@ def main(allowed_baseline: str | None = None) -> None:
         default=False,
         help="Build the model, skip training, evaluate once at epoch 0 (frozen backbone), write summary.json",
     )
+    # ---- Pillar 1 + Pillar 2 (EB-Ward + HierarchicalEBProtoLoss)
+    parser.add_argument("--enable-eb-plugin", action="store_true", default=False,
+                        help="Enable Pillar 2 HierarchicalEBProtoLoss on CLS features")
+    parser.add_argument("--eb-start-epoch", type=int, default=20,
+                        help="0-based epoch index to start Pillar 2 refresh & loss (default: 20 -> ep 21)")
+    parser.add_argument("--eb-refresh-freq", type=int, default=10,
+                        help="Epochs between EB-Ward sub-prototype bank refreshes (default: 10)")
+    parser.add_argument("--eb-overcluster-ratio", type=int, default=2,
+                        help="Fine over-clustering multiplier r (M = r * C, default: 2)")
+    parser.add_argument("--eb-kappa", type=float, default=1.5,
+                        help="Smooth Empirical-Bayes Harmonic Ward scale kappa (default: 1.5)")
+    parser.add_argument("--eb-temp", type=float, default=0.1,
+                        help="Temperature for fine sub-prototype contrastive loss (default: 0.1)")
+    parser.add_argument("--eb-w-subproto", type=float, default=0.35,
+                        help="Weight for Core-Gated Sub-Prototype Compaction loss (default: 0.35)")
+    parser.add_argument("--eb-w-repel", type=float, default=1.0,
+                        help="Weight for Encroachment-Gated Known-Novel Repulsion loss (default: 1.0)")
+    parser.add_argument("--eb-encroach-gamma", type=float, default=1.15,
+                        help="Encroachment radius multiplier gamma * r_kn (default: 1.15)")
+    parser.add_argument("--eb-fn-mask", action=argparse.BooleanOptionalAction, default=True,
+                        help="Enable EB-Ward Neutral Macro-Group False-Negative Masking (default: True)")
+    parser.add_argument("--eb-eval-final", action=argparse.BooleanOptionalAction, default=None,
+                        help="Run final Pillar 1 EB-Ward + 10-NN purity evaluation and dump .npz features")
     arguments, _ = parser.parse_known_args()
     recipe_info = apply_recipe(arguments)
 
@@ -1257,6 +1280,47 @@ def main(allowed_baseline: str | None = None) -> None:
     context["kmeans_n_init"] = arguments.kmeans_n_init
     context["kmeans_max_iter"] = arguments.kmeans_max_iter
     context["known_frequency_mapping"] = arguments.known_frequency_mapping
+
+    enable_eb_plugin = bool(getattr(arguments, "enable_eb_plugin", False))
+    eb_start_epoch = int(getattr(arguments, "eb_start_epoch", 20))
+    eb_refresh_freq = max(1, int(getattr(arguments, "eb_refresh_freq", 10)))
+    eb_overcluster_ratio = int(getattr(arguments, "eb_overcluster_ratio", 2))
+    eb_kappa = float(getattr(arguments, "eb_kappa", 1.5))
+    eb_temp = float(getattr(arguments, "eb_temp", 0.1))
+    eb_w_subproto = float(getattr(arguments, "eb_w_subproto", 0.35))
+    eb_w_repel = float(getattr(arguments, "eb_w_repel", 1.0))
+    eb_encroach_gamma = float(getattr(arguments, "eb_encroach_gamma", 1.15))
+    eb_fn_mask = bool(getattr(arguments, "eb_fn_mask", True))
+    eb_eval_final_arg = getattr(arguments, "eb_eval_final", None)
+    eb_eval_final = bool(eb_eval_final_arg) if eb_eval_final_arg is not None else enable_eb_plugin
+    eb_plugin = None
+    if enable_eb_plugin:
+        from prototail_gcd.methods.ebward import HierarchicalEBProtoLoss
+
+        eb_plugin = HierarchicalEBProtoLoss(
+            num_classes=dataset.num_classes,
+            overcluster_ratio=eb_overcluster_ratio,
+            temp=eb_temp,
+            w_subproto=eb_w_subproto,
+            w_repel=eb_w_repel,
+            encroach_gamma=eb_encroach_gamma,
+            use_fn_mask=eb_fn_mask,
+            merge_mode="eb_ward",
+            kappa=eb_kappa,
+            n_init_fine=2,
+        ).to(device)
+        context["eb_plugin"] = eb_plugin
+        context["eb_start_epoch"] = eb_start_epoch
+        print("=" * 68)
+        print(
+            f"[EB-WARD PILLAR 2 ACTIVE] start_ep={eb_start_epoch + 1} refresh_every={eb_refresh_freq} "
+            f"| r={eb_overcluster_ratio} kappa={eb_kappa:.2f} temp={eb_temp:.2f}"
+        )
+        print(
+            f"  w_subproto={eb_w_subproto:.2f} | fn_mask={eb_fn_mask} | "
+            f"w_repel={eb_w_repel:.2f} (encroach_gamma={eb_encroach_gamma:.2f})"
+        )
+        print("=" * 68, flush=True)
     if v3_spec is not None:
         context["v3_spec"] = v3_spec
         context["baseline_student_temp"] = float(baseline_config.get("student_temp", 0.1))
@@ -1780,6 +1844,34 @@ def main(allowed_baseline: str | None = None) -> None:
                             known_class_count, dataset.num_classes, epoch_display=epoch + 1,
                         )
                     t_sel += time.monotonic() - t0_s
+            if (
+                eb_plugin is not None
+                and dist_loader is not None
+                and epoch >= eb_start_epoch
+                and (epoch == eb_start_epoch or (epoch - eb_start_epoch) % eb_refresh_freq == 0)
+            ):
+                from prototail_gcd.methods.ebward import extract_loader_cls_features
+
+                t0_eb = time.monotonic()
+                eb_feats = extract_loader_cls_features(
+                    model, dist_loader, baseline, device, use_fp16=use_fp16_flag
+                )
+                eb_lab = eb_feats["labeled"].astype(bool)
+                eb_stats = eb_plugin.refresh_bank(
+                    eb_feats["cl"][~eb_lab],
+                    eb_feats["cl"][eb_lab],
+                    eb_feats["y"][eb_lab],
+                    device=device,
+                    seed=int(seed) + int(epoch),
+                )
+                t_sel += time.monotonic() - t0_eb
+                print(
+                    f"[EB-BANK REFRESH] ep={epoch + 1:3d} ({time.monotonic() - t0_eb:.2f}s) | "
+                    f"sub={int(eb_stats['n_sub'])} nov={int(eb_stats['n_novel_sub'])} "
+                    f"encroach={int(eb_stats['n_encroach_sub'])} sib_pairs={int(eb_stats['n_macro_siblings'])} | "
+                    f"med_sp(K/N)={eb_stats['med_kn_sp']:.3f}/{eb_stats['med_nov_sp']:.3f}",
+                    flush=True,
+                )
             t0_tr = time.monotonic()
             train_metrics = engine.train_epoch(dataset.train_loader, epoch)
             t_train = time.monotonic() - t0_tr
@@ -2133,6 +2225,40 @@ def main(allowed_baseline: str | None = None) -> None:
     elif v3_spec is not None:
         summary_data["v3_mode"] = v3_spec.name
         summary_data["v3_consensus_history"] = v3_consensus_history
+    eb_ward_final_summary: dict[str, Any] = {}
+    if eb_eval_final:
+        from prototail_gcd.methods.ebward import evaluate_eb_ward_final
+
+        print("\n[EB-WARD FINAL] Running Pillar 1 EB-Ward + 10-NN purity on Test & D_U...", flush=True)
+        eb_ward_final_summary = evaluate_eb_ward_final(
+            model,
+            dataset,
+            baseline,
+            device,
+            known_class_count,
+            metric_class_counts,
+            use_fp16=use_fp16_flag,
+            seeds=(0, 1, 2),
+            overcluster_ratio=eb_overcluster_ratio,
+            kappa=eb_kappa,
+            dump_dir=(output_directory if dump_features else None),
+            file_prefix=experiment_name,
+        )
+    summary_data["eb_plugin_enabled"] = enable_eb_plugin
+    if enable_eb_plugin:
+        summary_data["eb_plugin_config"] = {
+            "start_epoch": eb_start_epoch,
+            "refresh_freq": eb_refresh_freq,
+            "overcluster_ratio": eb_overcluster_ratio,
+            "kappa": eb_kappa,
+            "temp": eb_temp,
+            "w_subproto": eb_w_subproto,
+            "w_repel": eb_w_repel,
+            "encroach_gamma": eb_encroach_gamma,
+            "use_fn_mask": eb_fn_mask,
+        }
+    if eb_ward_final_summary:
+        summary_data["eb_ward_final"] = eb_ward_final_summary
     with summary_path.open("w", encoding="utf-8") as stream:
         json.dump(summary_data, stream, indent=2, sort_keys=True)
 

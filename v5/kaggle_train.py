@@ -604,6 +604,18 @@ def main() -> None:
     parser.add_argument("--prior-mode", choices=("estimated", "oracle", "oracle_sampling"), default=None)
     parser.add_argument("--save-epochs", type=str, default=None)
     parser.add_argument("--grad-probe-epochs", type=str, default=None)
+    # Pillar 1 + Pillar 2 (EB-Ward + HierarchicalEBProtoLoss)
+    parser.add_argument("--enable-eb-plugin", action="store_true", default=False)
+    parser.add_argument("--eb-start-epoch", type=int, default=None)
+    parser.add_argument("--eb-refresh-freq", type=int, default=None)
+    parser.add_argument("--eb-overcluster-ratio", type=int, default=None)
+    parser.add_argument("--eb-kappa", type=float, default=None)
+    parser.add_argument("--eb-temp", type=float, default=None)
+    parser.add_argument("--eb-w-subproto", type=float, default=None)
+    parser.add_argument("--eb-w-repel", type=float, default=None)
+    parser.add_argument("--eb-encroach-gamma", type=float, default=None)
+    parser.add_argument("--eb-fn-mask", action=argparse.BooleanOptionalAction, default=None)
+    parser.add_argument("--eb-eval-final", action=argparse.BooleanOptionalAction, default=None)
     parser.add_argument(
         "--use-momentum-teacher",
         "--use_momentum_teacher",
@@ -862,10 +874,28 @@ def main() -> None:
         ("--prior-mode", "prior_mode"),
         ("--save-epochs", "save_epochs"),
         ("--grad-probe-epochs", "grad_probe_epochs"),
+        ("--eb-start-epoch", "eb_start_epoch"),
+        ("--eb-refresh-freq", "eb_refresh_freq"),
+        ("--eb-overcluster-ratio", "eb_overcluster_ratio"),
+        ("--eb-kappa", "eb_kappa"),
+        ("--eb-temp", "eb_temp"),
+        ("--eb-w-subproto", "eb_w_subproto"),
+        ("--eb-w-repel", "eb_w_repel"),
+        ("--eb-encroach-gamma", "eb_encroach_gamma"),
     ):
         value = getattr(args, attr, None)
         if value is not None:
             cmd.extend([flag, str(value)])
+    if getattr(args, "enable_eb_plugin", False):
+        cmd.append("--enable-eb-plugin")
+    if getattr(args, "eb_fn_mask", None) is True:
+        cmd.append("--eb-fn-mask")
+    elif getattr(args, "eb_fn_mask", None) is False:
+        cmd.append("--no-eb-fn-mask")
+    if getattr(args, "eb_eval_final", None) is True:
+        cmd.append("--eb-eval-final")
+    elif getattr(args, "eb_eval_final", None) is False:
+        cmd.append("--no-eb-eval-final")
     if getattr(args, "use_momentum_teacher", None) is True:
         cmd.append("--use-momentum-teacher")
     elif getattr(args, "use_momentum_teacher", None) is False:

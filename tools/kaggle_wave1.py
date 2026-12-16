@@ -621,6 +621,43 @@ EXP_SPECS: dict[str, tuple[list[str], str]] = {
          "--save-epochs", "5,6,7,10,20,50,100", "--grad-probe-epochs", "1,5,6,7,10,11,20,50,100"],
         "v7: P0 loss ON only ep1-10, then zero (pure lock-in test: read Global KM)",
     ),
+    # --- EB-Ward Pillar 2 controlled ablation (paired-RNG vs m2-pr / m1-pr) ---
+    "m2-eb-comp-pr": (
+        ["--recipe", "m2", "--paired-rng", "--enable-eb-plugin", "--no-eb-fn-mask",
+         "--eb-start-epoch", "20", "--eb-refresh-freq", "10",
+         "--eb-w-subproto", "0.35", "--eb-w-repel", "0.0", "--eb-eval-final"],
+        "Pillar 2a on M2: Core-Gated Sub-Prototype Compaction ONLY (no FN-mask, no repulsion)",
+    ),
+    "m2-eb-cmask-pr": (
+        ["--recipe", "m2", "--paired-rng", "--enable-eb-plugin", "--eb-fn-mask",
+         "--eb-start-epoch", "20", "--eb-refresh-freq", "10",
+         "--eb-w-subproto", "0.35", "--eb-w-repel", "0.0", "--eb-eval-final"],
+        "Pillar 2b on M2: Compaction + EB-Ward Neutral Macro False-Negative Mask (no repulsion)",
+    ),
+    "m2-eb-full-pr": (
+        ["--recipe", "m2", "--paired-rng", "--enable-eb-plugin", "--eb-fn-mask",
+         "--eb-start-epoch", "20", "--eb-refresh-freq", "10",
+         "--eb-w-subproto", "0.35", "--eb-w-repel", "1.0", "--eb-encroach-gamma", "1.15", "--eb-eval-final"],
+        "Pillar 2 Full on M2: Compaction + Neutral Macro FN-Mask + Encroachment-Gated Repulsion",
+    ),
+    "m1-eb-comp-pr": (
+        ["--recipe", "m1", "--paired-rng", "--enable-eb-plugin", "--no-eb-fn-mask",
+         "--eb-start-epoch", "20", "--eb-refresh-freq", "10",
+         "--eb-w-subproto", "0.35", "--eb-w-repel", "0.0", "--eb-eval-final"],
+        "Pillar 2a on M1: Core-Gated Sub-Prototype Compaction ONLY",
+    ),
+    "m1-eb-cmask-pr": (
+        ["--recipe", "m1", "--paired-rng", "--enable-eb-plugin", "--eb-fn-mask",
+         "--eb-start-epoch", "20", "--eb-refresh-freq", "10",
+         "--eb-w-subproto", "0.35", "--eb-w-repel", "0.0", "--eb-eval-final"],
+        "Pillar 2b on M1: Compaction + Neutral Macro FN-Mask",
+    ),
+    "m1-eb-full-pr": (
+        ["--recipe", "m1", "--paired-rng", "--enable-eb-plugin", "--eb-fn-mask",
+         "--eb-start-epoch", "20", "--eb-refresh-freq", "10",
+         "--eb-w-subproto", "0.35", "--eb-w-repel", "1.0", "--eb-encroach-gamma", "1.15", "--eb-eval-final"],
+        "Pillar 2 Full on M1: Compaction + Neutral Macro FN-Mask + Encroachment-Gated Repulsion",
+    ),
 }
 
 EXP_ALIASES = {

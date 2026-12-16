@@ -239,6 +239,42 @@ class TrainingEngine:
                 if "loss_ce" in losses:
                     losses["loss_ce"] = losses["loss_ce"] + method_total
                 total_loss = losses["total"]
+
+        # Pillar 2 (HierarchicalEBProtoLoss): always computed in float32 outside
+        # autocast for AMP safety; operates purely on L2-normalized CLS features.
+        eb_plugin = self.context.get("eb_plugin")
+        if eb_plugin is not None and getattr(eb_plugin, "is_ready", False):
+            eb_start = int(self.context.get("eb_start_epoch", 20))
+            if int(epoch) >= eb_start:
+                eb_branch = (
+                    output.branches.get("contrastive")
+                    or output.branches.get("student")
+                )
+                if eb_branch is not None and eb_branch.global_features is not None:
+                    num_views = int(self.context.get("num_views", 2))
+                    z_views = eb_branch.global_features.chunk(num_views)
+                    if len(z_views) >= 2:
+                        eb_mask = (
+                            batch.original_labeled_mask
+                            if batch.original_labeled_mask is not None
+                            else batch.labeled_mask
+                        )
+                        with autocast_cuda(enabled=False):
+                            eb_out = eb_plugin(z_views[0], z_views[1], eb_mask)
+                        eb_total = eb_out["total"]
+                        total_loss = total_loss.float() + eb_total
+                        losses = {
+                            **losses,
+                            "eb_total": eb_total,
+                            "eb_subproto": eb_out["subproto"],
+                            "eb_repel": eb_out["repel"],
+                            "eb_agree_frac": eb_out["agree_frac"],
+                            "eb_enc_frac": eb_out["enc_frac"],
+                            "total": total_loss,
+                        }
+                        if "loss_cl" in losses:
+                            losses["loss_cl"] = losses["loss_cl"].float() + eb_total
+
         return output, losses, total_loss, step_context, method_total
 
     def _run_grad_probe(self, batch: TrainingBatch, epoch: int) -> None:
