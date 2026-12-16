@@ -533,6 +533,14 @@ EXP_SPECS: dict[str, tuple[list[str], str]] = {
         "Full: BaCon + Prototype_Tailaware + Known/Novel pseudo-labeling",
     ),
     "base-m1": (["--recipe", "m1"], "Base + M1: BaCon + EMA teacher + LP-FT (backbone LR scale 0.2)"),
+    "m1-proto": (
+        ["--recipe", "m1", "--enable-prototail", "--use-parts", "--ablate-adaptive-capacity"],
+        "Base + M1 + Prototype: LP-FT + LatentPartModule (no tail-aware capacity reg)",
+    ),
+    "m1-pseudo": (
+        ["--recipe", "m1", "--enable-pseudo-labeling", "--enable-novel-pseudo"],
+        "Base + M1 + Pseudo: LP-FT + Known/Novel pseudo-labeling",
+    ),
     # --- Existing recipe shortcuts ---
     "r1": (["--recipe", "r1"], "R1: BaCon, no global EMA teacher"),
     "r2": (["--recipe", "r2"], "R2: R1 + global EMA teacher"),
@@ -656,6 +664,10 @@ EXP_ALIASES = {
     "prototype": "proto",
     "prototype_tailaware": "prototail",
     "prototype-tailaware": "prototail",
+    "base-m1-proto": "m1-proto",
+    "proto-m1": "m1-proto",
+    "base-m1-pseudo": "m1-pseudo",
+    "pseudo-m1": "m1-pseudo",
     "docx-b": "m1-p0",
     "docx-c": "c",
     "docx-d": "d",

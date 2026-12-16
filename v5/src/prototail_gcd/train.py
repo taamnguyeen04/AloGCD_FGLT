@@ -580,7 +580,7 @@ def resolve_method_activation(
     the plugin exactly when ``--proto p0`` asks for it.
     """
     if v4_active:
-        if proto_on:
+        if proto_on or use_parts:
             return True, True
         return False, False
     if v3_spec is not None:
@@ -916,9 +916,7 @@ def main(allowed_baseline: str | None = None) -> None:
     method_config = config.get("method", {})
     if not isinstance(method_config, dict):
         raise ValueError("method configuration must be a mapping")
-    if v4_spec is not None or v3_spec is not None:
-        # --v4-mode only controls the BaCon recipe (LP-FT, ep0 distillation, BIA).
-        # The Prototype plugin is orthogonal and can be layered on top.
+    if v3_spec is not None:
         enable_pseudo = False
         enable_novel = False
     use_parts, method_config["enabled"] = resolve_method_activation(
