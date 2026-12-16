@@ -1,8 +1,16 @@
-"""Herbarium 19 GCD data adapter supporting precomputed long-tail splits and manifests."""
+"""Herbarium 19 GCD data adapter using the official CVPR 2022 GCD split (herbarium_19_class_splits.pkl).
+
+Matches SimGCD and SelEx bit-for-bit:
+  - Full natural long-tailed small-train (~34,225 images, 683 species).
+  - Official 341 Old (Known) / 342 New (Novel) class split from herbarium_19_class_splits.pkl.
+  - 50% of Old class instances sampled with seed=0 (exact subsample_instances parity) -> D_L;
+    remaining 50% Old + 100% New -> D_U.
+  - Test evaluation on small-validation when present (fallback to D_U if absent).
+"""
 
 from __future__ import annotations
 
-import os
+import pickle
 from pathlib import Path
 from typing import Any, Mapping, Sequence
 
@@ -22,10 +30,11 @@ from prototail_gcd.data.protocol import DatasetBundle
 
 N_CLASS = 683
 N_KNOWN = 341
+SPLIT_PKL_NAME = "herbarium_19_class_splits.pkl"
 
 
 def resolve_herbarium_image_dir(root: Path) -> Path:
-    """Auto-resolve the directory containing 683 class subdirectories."""
+    """Auto-resolve the train directory containing 683 class subdirectories."""
     root = Path(root).expanduser().resolve()
     candidates = [
         root / "small-train" / "small-train",
@@ -45,21 +54,57 @@ def resolve_herbarium_image_dir(root: Path) -> Path:
     )
 
 
-def _load_split_tensor(path: Path) -> np.ndarray:
-    if not path.is_file():
-        raise FileNotFoundError(f"Required Herbarium split file is missing: {path}")
-    tensor = torch.load(path, map_location="cpu")
-    if not isinstance(tensor, torch.Tensor):
-        raise TypeError(f"Split file {path} did not contain a torch tensor")
-    return tensor.numpy().astype(np.int64)
+def resolve_herbarium_val_dir(root: Path) -> Path | None:
+    """Auto-resolve small-validation containing 683 class subdirectories (None if absent)."""
+    root = Path(root).expanduser().resolve()
+    candidates = [
+        root / "small-validation" / "small-validation",
+        root / "small-validation",
+        root / "val" / "val",
+        root / "val",
+        root / "validation",
+    ]
+    for c in candidates:
+        if c.is_dir():
+            subdirs = [x for x in c.iterdir() if x.is_dir()]
+            if len(subdirs) == N_CLASS:
+                return c
+    return None
+
+
+def locate_herbarium_class_splits(splits_root: Path | None = None) -> Path:
+    """Locate the official GCD herbarium_19_class_splits.pkl file."""
+    this_file = Path(__file__).resolve()
+    v5_root = this_file.parents[3]  # .../v5
+    candidates: list[Path] = []
+    if splits_root is not None:
+        sr = Path(splits_root)
+        candidates.extend([
+            sr / SPLIT_PKL_NAME,
+            sr / "herbarium19" / SPLIT_PKL_NAME,
+            sr / "herbarium_19" / SPLIT_PKL_NAME,
+            sr / "ssb_splits" / SPLIT_PKL_NAME,
+        ])
+    candidates.extend([
+        v5_root / "splits" / "herbarium19" / SPLIT_PKL_NAME,
+        v5_root / "splits" / SPLIT_PKL_NAME,
+        v5_root.parent / "v5" / "splits" / "herbarium19" / SPLIT_PKL_NAME,
+        v5_root.parent / "data" / "ssb_splits" / SPLIT_PKL_NAME,
+    ])
+    for cand in candidates:
+        if cand.is_file():
+            return cand
+    raise FileNotFoundError(
+        f"Could not find official Herbarium-19 split file {SPLIT_PKL_NAME!r}. "
+        "Checked: " + ", ".join(str(c) for c in candidates)
+    )
 
 
 class HerbariumDataset(Dataset):
-    """Herbarium 19 dataset wrapping sorted class folders."""
+    """Herbarium 19 dataset wrapping a 683-class ImageFolder directory."""
 
-    def __init__(self, root: Path, transform: Any = None):
-        self.root = Path(root).expanduser().resolve()
-        self.img_dir = resolve_herbarium_image_dir(self.root)
+    def __init__(self, img_dir: Path, transform: Any = None):
+        self.img_dir = Path(img_dir).expanduser().resolve()
         self.transform = transform
 
         folder_ds = ImageFolder(str(self.img_dir))
@@ -202,7 +247,7 @@ def _make_transforms(image_size: int, crop_pct: float):
 
 
 class HerbariumLongTailAdapter:
-    """Herbarium 19 adapter supporting data_uq_idxs splits and manifest fallback."""
+    """Official natural long-tailed Herbarium 19 adapter (herbarium_19_class_splits.pkl)."""
 
     name = "herbarium19"
 
@@ -211,75 +256,76 @@ class HerbariumLongTailAdapter:
         optimization = config["optimization"]
         protocol_config = data_config.get("protocol", {})
 
-        imbalance_ratio = protocol_config.get("imbalance_ratio", 20)
-        known_class_count = int(protocol_config.get("known_class_count", N_KNOWN))
+        prop_train_labels = float(protocol_config.get("prop_train_labels", 0.5))
         image_size = int(data_config.get("image_size", 224))
         crop_pct = float(data_config.get("crop_pct", 0.875))
 
-        # Precomputed data_uq_idxs split
-        splits_root = Path(data_config.get("splits_root", "data_uq_idxs"))
-        split_name = f"herbarium19_k{known_class_count}_imb{imbalance_ratio}"
-        split_directory = splits_root / split_name
+        splits_root = Path(data_config["splits_root"]) if data_config.get("splits_root") else None
+        pkl_path = locate_herbarium_class_splits(splits_root)
+        with pkl_path.open("rb") as f:
+            class_splits = pickle.load(f)
 
-        if not split_directory.is_dir():
-            # Check candidate directories
-            found = False
-            for cand in [
-                Path("data_uq_idxs") / split_name,
-                Path("../data_uq_idxs") / split_name,
-                Path(r"C:\Users\tam\Documents\GitHub\gcd-hosts\prototail\data_uq_idxs") / split_name,
-                Path(r"C:\Users\tam\Documents\GitHub\BaCon\data_uq_idxs") / split_name,
-            ]:
-                if cand.is_dir():
-                    split_directory = cand
-                    found = True
-                    break
-            if not found:
-                raise FileNotFoundError(
-                    f"Herbarium split directory not found: {split_directory}. "
-                    "Run scripts/make_herbarium_splits.py to generate."
-                )
-
-        labeled_indices = _load_split_tensor(split_directory / "l_k_uq_idxs.pt")
-        unlabeled_known_indices = _load_split_tensor(split_directory / "unl_k_uq_idxs.pt")
-        unlabeled_novel_indices = _load_split_tensor(split_directory / "unl_unk_uq_idxs.pt")
-
-        print("=" * 65)
-        print(f"[DATASET PROTOCOL] Dataset: Herbarium 19 | Split: {split_directory.name}")
-        print(f" - Splits Directory: {split_directory}")
-        print(f" - Labeled Samples:         {len(labeled_indices)}")
-        print(f" - Unlabeled Known Samples: {len(unlabeled_known_indices)}")
-        print(f" - Unlabeled Novel Samples: {len(unlabeled_novel_indices)}")
-        print(
-            f" - Total Train Samples:     "
-            f"{len(labeled_indices) + len(unlabeled_known_indices) + len(unlabeled_novel_indices)}"
-        )
-        print("=" * 65)
+        known_classes = [int(c) for c in class_splits["Old"]]
+        novel_classes = [int(c) for c in class_splits["New"]]
+        known_class_count = len(known_classes)
+        if known_class_count != N_KNOWN or len(novel_classes) != (N_CLASS - N_KNOWN):
+            raise ValueError(
+                f"Expected 341/342 Old/New classes in {pkl_path}, "
+                f"got {known_class_count}/{len(novel_classes)}"
+            )
+        if set(known_classes) & set(novel_classes):
+            raise ValueError("Herbarium known and novel class splits overlap")
 
         train_transform, test_transform = _make_transforms(image_size, crop_pct)
         view_count = int(optimization.get("num_views", 2))
         root = Path(data_config.get("root", r"D:\data\Herbarium 19"))
+        train_img_dir = resolve_herbarium_image_dir(root)
+        val_img_dir = resolve_herbarium_val_dir(root)
 
         train_dataset = HerbariumDataset(
-            root, transform=_MultiViewTransform(train_transform, view_count)
+            train_img_dir, transform=_MultiViewTransform(train_transform, view_count)
         )
-        eval_dataset = HerbariumDataset(root, transform=test_transform)
+        eval_dataset = HerbariumDataset(train_img_dir, transform=test_transform)
 
-        all_unlabeled_indices = np.concatenate(
-            (unlabeled_known_indices, unlabeled_novel_indices)
+        train_targets = np.asarray(train_dataset.targets, dtype=np.int64)
+        known_set = set(known_classes)
+
+        # Exact GCD / SimGCD / SelEx subsample_instances parity (seed=0, prop=0.5 over Old classes)
+        old_positions = np.asarray(
+            [idx for idx, t in enumerate(train_targets) if int(t) in known_set],
+            dtype=np.int64,
+        )
+        rng = np.random.RandomState(0)
+        chosen = rng.choice(
+            len(old_positions),
+            replace=False,
+            size=int(prop_train_labels * len(old_positions)),
+        )
+        lab_mask_old = np.zeros(len(old_positions), dtype=bool)
+        lab_mask_old[chosen] = True
+        labeled_indices = old_positions[lab_mask_old]
+        unlabeled_known_indices = old_positions[~lab_mask_old]
+        unlabeled_novel_indices = np.asarray(
+            [idx for idx, t in enumerate(train_targets) if int(t) not in known_set],
+            dtype=np.int64,
+        )
+        labeled_set = set(labeled_indices.tolist())
+        all_unlabeled_indices = np.asarray(
+            [idx for idx in range(len(train_targets)) if idx not in labeled_set],
+            dtype=np.int64,
         )
         all_indices = np.concatenate((labeled_indices, all_unlabeled_indices))
 
-        train_targets = np.array(train_dataset.targets, dtype=np.int64)
-        known_classes = sorted(set(train_targets[labeled_indices].tolist()))
-        novel_classes = sorted(set(train_targets[unlabeled_novel_indices].tolist()))
-
-        if len(known_classes) != known_class_count:
-            raise ValueError(
-                f"Expected {known_class_count} known Herbarium classes, found {len(known_classes)}"
-            )
-        if set(known_classes) & set(novel_classes):
-            raise ValueError("Herbarium known and novel class splits overlap")
+        print("=" * 65)
+        print(f"[DATASET PROTOCOL] Dataset: Herbarium 19 (Official Natural LT)")
+        print(f" - Class Split File:        {pkl_path}")
+        print(f" - Train Dir:               {train_img_dir}")
+        print(f" - Val/Test Dir:            {val_img_dir or '(fallback -> D_U)'}")
+        print(f" - Labeled Samples (50% O): {len(labeled_indices)}")
+        print(f" - Unlabeled Known Samples: {len(unlabeled_known_indices)}")
+        print(f" - Unlabeled Novel Samples: {len(unlabeled_novel_indices)}")
+        print(f" - Total Train Samples:     {len(all_indices)}")
+        print("=" * 65)
 
         class_to_id = {
             original_id: mapped_id
@@ -312,13 +358,17 @@ class HerbariumLongTailAdapter:
             collate_fn=_collate_training,
         )
 
-        # Standard GCD evaluation loaders:
-        # 1. 'unlabeled_train': evaluated on all unlabeled discovery data (known unl + novel unl)
-        # 2. 'test': standard evaluation protocol (points to unlabeled discovery set)
-        # 3. 'distribution': used for background class frequency estimation
         unlabeled_eval = _HerbariumSubset(
             eval_dataset, all_unlabeled_indices, class_to_id, labeled=True
         )
+        if val_img_dir is not None:
+            val_dataset = HerbariumDataset(val_img_dir, transform=test_transform)
+            test_eval = _HerbariumSubset(
+                val_dataset, np.arange(len(val_dataset), dtype=np.int64), class_to_id, labeled=True
+            )
+        else:
+            test_eval = unlabeled_eval
+
         distribution_view = _HerbariumDistributionSet(
             eval_dataset, labeled_indices, all_unlabeled_indices, class_to_id
         )
@@ -332,7 +382,7 @@ class HerbariumLongTailAdapter:
         eval_batch_size = int(data_config.get("eval_batch_size", 256))
         evaluation_loaders = {
             "test": DataLoader(
-                unlabeled_eval,
+                test_eval,
                 batch_size=eval_batch_size,
                 shuffle=False,
                 num_workers=int(optimization.get("num_workers", 2)),

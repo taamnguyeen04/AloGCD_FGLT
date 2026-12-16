@@ -309,7 +309,7 @@ def _prepare_gcd_dataset(
         _k_air = 50 if _st.lower() == "ssb" else 80
         pattern = f"aircraft_{_tp}k{_k_air}_imb{imb_ratio}"
     elif norm in ("herbarium", "herbarium19", "herb19"):
-        pattern = f"herbarium19_k341_imb{imb_ratio}"
+        pattern = "herbarium19"
     elif norm in ("inat", "inat2018", "inaturalist", "inaturalist2018"):
         pattern = "inat2018_k4071_natural" if str(imb_ratio).lower() == "natural" else f"inat2018_k4071_imb{imb_ratio}"
     elif norm in ("cifar100", "cifar-100"):
@@ -321,9 +321,9 @@ def _prepare_gcd_dataset(
     else:
         pattern = f"*_imb{imb_ratio}"
 
-    if norm in ("imagenet100", "imagenet-100", "imagenet"):
-        if (repo_root / "splits/imagenet100").is_dir():
-            splits_root = str(repo_root / "splits/imagenet100")
+    if norm in ("imagenet100", "imagenet-100", "imagenet", "herbarium", "herbarium19", "herb19"):
+        if (repo_root / "splits" / pattern).is_dir():
+            splits_root = str(repo_root / "splits" / pattern)
         elif (repo_root / "splits").is_dir():
             splits_root = str(repo_root / "splits")
         else:

@@ -75,8 +75,6 @@ def _split_dir_name(dataset: str, imb_ratio: int, split_tag: str | None) -> str 
         return f"aircraft_{tp}k{k_air}_imb{imb_ratio}"
     if dataset == "cifar100":
         return f"cifar100_k80_imb{imb_ratio}"
-    if dataset == "herbarium19":
-        return f"herbarium19_k341_imb{imb_ratio}"
     return None
 
 
@@ -87,7 +85,7 @@ def build_command(args: argparse.Namespace) -> tuple[str, list[str], Path]:
     epochs = args.epochs if args.epochs is not None else DEFAULT_EPOCHS.get(dataset, 100)
     imb_ratio = int(args.imb_ratio)
     tag_suffix = f"-{args.split_tag}" if args.split_tag else ""
-    imb_suffix = f"-i{imb_ratio}" if dataset in ("cub", "cars", "aircraft", "cifar100", "herbarium19") else ""
+    imb_suffix = f"-i{imb_ratio}" if dataset in ("cub", "cars", "aircraft", "cifar100") else ""
     slug = f"pt-{key}-{dataset}{tag_suffix}{imb_suffix}-s{args.seed}-{args.tag}"
     if not _slug_ok(slug):
         raise SystemExit(f"invalid slug {slug!r}; use a shorter --tag")
@@ -106,7 +104,7 @@ def build_command(args: argparse.Namespace) -> tuple[str, list[str], Path]:
 
     if args.splits_root:
         splits_root = Path(args.splits_root)
-    elif dataset == "in100":
+    elif dataset in ("in100", "herbarium19"):
         splits_root = V5 / "splits"
     else:
         pat = _split_dir_name(dataset, imb_ratio, args.split_tag)
@@ -140,7 +138,8 @@ def build_command(args: argparse.Namespace) -> tuple[str, list[str], Path]:
     cmd.extend(DATASET_COMMON[dataset])
     if args.split_tag:
         cmd.extend(["--split-tag", str(args.split_tag)])
-    cmd.extend(["--imb-ratio", str(imb_ratio)])
+    if dataset not in ("in100", "herbarium19"):
+        cmd.extend(["--imb-ratio", str(imb_ratio)])
     cmd.extend(["--seed", str(args.seed)])
     cmd.extend(exp_flags)
     return slug, cmd, output_dir
